@@ -1,0 +1,163 @@
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const MKVMERGE: &str = "mkvmerge.exe";
+const MKVEXTRACT: &str = "mkvextract.exe";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPaths {
+    pub mkvmerge: PathBuf,
+    pub mkvextract: PathBuf,
+}
+
+pub fn validate_tool_files(directory: &Path) -> Result<ToolPaths> {
+    let mkvmerge = directory.join(MKVMERGE);
+    let mkvextract = directory.join(MKVEXTRACT);
+
+    if !mkvmerge.is_file() {
+        anyhow::bail!("missing {MKVMERGE} in {}", directory.display());
+    }
+    if !mkvextract.is_file() {
+        anyhow::bail!("missing {MKVEXTRACT} in {}", directory.display());
+    }
+
+    Ok(ToolPaths {
+        mkvmerge,
+        mkvextract,
+    })
+}
+
+pub fn validate_tool_dir(directory: &Path) -> Result<ToolPaths> {
+    let paths = validate_tool_files(directory)?;
+    run_version(&paths.mkvmerge, "mkvmerge")?;
+    run_version(&paths.mkvextract, "mkvextract")?;
+    Ok(paths)
+}
+
+pub fn discover_tools(custom_dir: Option<&Path>) -> Option<ToolPaths> {
+    let fallback_directories = path_directories()
+        .chain(common_directories())
+        .collect::<Vec<_>>();
+    discover_tools_from(custom_dir, fallback_directories, validate_tool_dir)
+}
+
+fn discover_tools_from(
+    custom_dir: Option<&Path>,
+    fallback_directories: impl IntoIterator<Item = PathBuf>,
+    validate: impl Fn(&Path) -> Result<ToolPaths>,
+) -> Option<ToolPaths> {
+    if let Some(paths) = custom_dir.and_then(|directory| validate(directory).ok()) {
+        return Some(paths);
+    }
+
+    fallback_directories
+        .into_iter()
+        .find_map(|directory| validate(&directory).ok())
+}
+
+fn run_version(executable: &Path, name: &str) -> Result<()> {
+    let status = process_command(executable)
+        .arg("--version")
+        .status()
+        .with_context(|| format!("start {name} at {}", executable.display()))?;
+    if !status.success() {
+        anyhow::bail!("{name} version check failed with {status}");
+    }
+    Ok(())
+}
+
+pub(crate) fn process_command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn path_directories() -> impl Iterator<Item = PathBuf> {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+}
+
+fn common_directories() -> impl Iterator<Item = PathBuf> {
+    let mut directories = Vec::new();
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(root) = std::env::var_os(variable) {
+            directories.push(PathBuf::from(root).join("MKVToolNix"));
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        directories.push(
+            PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("MKVToolNix"),
+        );
+    }
+    directories.into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn accepts_directory_with_both_expected_programs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        fs::write(directory.path().join("mkvmerge.exe"), b"fixture").expect("mkvmerge fixture");
+        fs::write(directory.path().join("mkvextract.exe"), b"fixture").expect("mkvextract fixture");
+
+        let paths = validate_tool_files(directory.path()).expect("tool files");
+
+        assert_eq!(paths.mkvmerge, directory.path().join("mkvmerge.exe"));
+        assert_eq!(paths.mkvextract, directory.path().join("mkvextract.exe"));
+    }
+
+    #[test]
+    fn missing_extractor_names_the_missing_program() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        fs::write(directory.path().join("mkvmerge.exe"), b"fixture").expect("mkvmerge fixture");
+
+        let error = validate_tool_files(directory.path()).expect_err("missing mkvextract");
+
+        assert!(error.to_string().contains("mkvextract.exe"));
+    }
+
+    #[test]
+    fn full_validation_rejects_non_runnable_program() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        fs::write(directory.path().join("mkvmerge.exe"), b"not an executable")
+            .expect("mkvmerge fixture");
+        fs::write(
+            directory.path().join("mkvextract.exe"),
+            b"not an executable",
+        )
+        .expect("mkvextract fixture");
+
+        let error = validate_tool_dir(directory.path()).expect_err("invalid programs");
+
+        assert!(error.to_string().contains("mkvmerge"));
+    }
+
+    #[test]
+    fn custom_directory_wins_before_fallback_directories() {
+        let custom = std::path::PathBuf::from(r"C:\Custom\MKVToolNix");
+        let fallback = std::path::PathBuf::from(r"C:\Fallback\MKVToolNix");
+        let candidates = vec![custom.clone(), fallback];
+
+        let found = discover_tools_from(Some(&custom), candidates, |directory| {
+            Ok(ToolPaths {
+                mkvmerge: directory.join(MKVMERGE),
+                mkvextract: directory.join(MKVEXTRACT),
+            })
+        })
+        .expect("custom tool paths");
+
+        assert_eq!(found.mkvmerge, custom.join(MKVMERGE));
+    }
+}
