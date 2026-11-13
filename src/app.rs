@@ -75,6 +75,9 @@ struct FileRow {
     track_options: Vec<TrackOption>,
     chinese_id: Option<u64>,
     english_id: Option<u64>,
+    /// Per-file switch. Checked means translate the English track with AI,
+    /// even when a Chinese track exists.
+    ai_translate: bool,
     status: RowStatus,
     error: Option<String>,
     warnings: Vec<String>,
@@ -93,6 +96,7 @@ impl FileRow {
             track_options: Vec::new(),
             chinese_id: None,
             english_id: None,
+            ai_translate: false,
             status,
             error: None,
             warnings: Vec::new(),
@@ -116,7 +120,9 @@ impl FileRow {
             .collect();
         self.chinese_id = suggestion.chinese;
         self.english_id = suggestion.english;
-        self.status = if suggestion.needs_confirmation && !self.can_translate(translation_enabled) {
+        // Translation is opt-in per file; the header checkbox can select all.
+        self.ai_translate = false;
+        self.status = if suggestion.needs_confirmation && !self.can_process(translation_enabled) {
             RowStatus::NeedsConfirmation
         } else {
             RowStatus::Ready
@@ -133,12 +139,13 @@ impl FileRow {
         self.metadata = Some(metadata);
     }
 
-    fn can_translate(&self, translation_enabled: bool) -> bool {
-        translation_enabled && self.english_id.is_some() && self.chinese_id.is_none()
+    fn can_process(&self, translation_enabled: bool) -> bool {
+        self.english_id.is_some()
+            && (self.chinese_id.is_some() || (translation_enabled && self.ai_translate))
     }
 
     fn update_manual_selection(&mut self, translation_enabled: bool) {
-        if self.english_id.is_some() && (self.chinese_id.is_some() || translation_enabled) {
+        if self.can_process(translation_enabled) {
             self.status = RowStatus::Ready;
             self.error = None;
         } else {
@@ -153,6 +160,12 @@ impl FileRow {
             && let Some(note) = &self.progress_note
         {
             return note.clone();
+        }
+        if self.status == RowStatus::NeedsConfirmation
+            && self.chinese_id.is_none()
+            && !self.ai_translate
+        {
+            return "缺少中文字幕".to_owned();
         }
         match (&self.status, self.error.as_deref()) {
             (RowStatus::Failed, Some(error)) => {
@@ -516,13 +529,11 @@ impl AppState {
 
         let translation_enabled = self.config.translation.enabled;
         let translation = translation_enabled.then(|| self.config.translation.clone());
-        let translation_needed = translation.as_ref().is_some_and(|config| {
-            config.always_translate
-                || self
-                    .rows
-                    .iter()
-                    .any(|row| row.english_id.is_some() && row.chinese_id.is_none())
-        });
+        let translation_needed = translation.is_some()
+            && self
+                .rows
+                .iter()
+                .any(|row| row.english_id.is_some() && row.ai_translate);
         if translation_needed
             && let Some(config) = &translation
             && let Err(error) = config.validate_for_run()
@@ -546,20 +557,34 @@ impl AppState {
                 row.error = Some("缺少英文字幕轨道".to_owned());
                 continue;
             };
-            if row.chinese_id.is_none() && !translation_enabled {
+            if row.ai_translate && !translation_enabled {
                 log::warn!(
-                    "skipping {}: missing Chinese track and AI translation is disabled",
+                    "skipping {}: AI translation is checked but the feature is disabled",
                     row.source.display()
                 );
                 row.status = RowStatus::Skipped;
-                row.error = Some("缺少中文字幕轨道，且未启用 AI 翻译".to_owned());
+                row.error = Some("已勾选 AI 翻译，但翻译功能未启用".to_owned());
                 continue;
             }
+            if !row.ai_translate && row.chinese_id.is_none() {
+                log::warn!(
+                    "skipping {}: missing Chinese track and AI translation is unchecked",
+                    row.source.display()
+                );
+                row.status = RowStatus::Skipped;
+                row.error = Some("缺少中文字幕，且未勾选 AI 翻译".to_owned());
+                continue;
+            }
+            let (chinese_id, translation) = if row.ai_translate {
+                (None, translation.clone())
+            } else {
+                (row.chinese_id, None)
+            };
             requests.push(JobRequest {
                 source: row.source.clone(),
-                chinese_id: row.chinese_id,
+                chinese_id,
                 english_id,
-                translation: translation.clone(),
+                translation,
                 notes: row.notes.clone(),
             });
             row_indices.push(index);
@@ -892,6 +917,7 @@ impl AppState {
             row.track_options.clear();
             row.chinese_id = None;
             row.english_id = None;
+            row.ai_translate = false;
             row.status = RowStatus::AwaitingScan;
             row.error = None;
             row.warnings.clear();
@@ -973,16 +999,30 @@ impl AppState {
             return;
         }
 
+        let translation_enabled = self.config.translation.enabled;
+        let all_ai = !self.rows.is_empty() && self.rows.iter().all(|row| row.ai_translate);
+        let mut toggle_all: Option<bool> = None;
         let mut open_notes: Option<(usize, String)> = None;
         egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("file_table")
                 .striped(true)
-                .num_columns(5)
+                .num_columns(6)
                 .spacing([18.0, 10.0])
                 .show(ui, |ui| {
                     ui.strong("文件");
                     ui.strong("中文字幕");
                     ui.strong("英文字幕");
+                    let mut all_checked = all_ai;
+                    if ui
+                        .add_enabled(
+                            translation_enabled,
+                            egui::Checkbox::new(&mut all_checked, "AI 翻译"),
+                        )
+                        .on_hover_text("勾选/取消勾选所有文件的 AI 翻译")
+                        .changed()
+                    {
+                        toggle_all = Some(all_checked);
+                    }
                     ui.strong("影片说明");
                     ui.strong("状态");
                     ui.end_row();
@@ -1011,6 +1051,22 @@ impl AppState {
                             false,
                             self.config.translation.enabled,
                         );
+                        let ai_editable =
+                            translation_enabled && !matches!(row.status, RowStatus::Processing);
+                        let mut ai_response = ui.add_enabled(
+                            ai_editable,
+                            egui::Checkbox::new(&mut row.ai_translate, ""),
+                        );
+                        if ai_response.changed() {
+                            row.update_manual_selection(translation_enabled);
+                        }
+                        ai_response = ai_response.on_hover_text(if !translation_enabled {
+                            "请先在翻译设置中启用 AI 翻译功能"
+                        } else if row.ai_translate {
+                            "已勾选：忽略中文字幕，使用 AI 翻译英文字幕"
+                        } else {
+                            "未勾选：使用中文字幕；没有中文字幕时会跳过该文件"
+                        });
                         let notes_button = if row.notes.trim().is_empty() {
                             "添加"
                         } else {
@@ -1042,6 +1098,14 @@ impl AppState {
                     }
                 });
         });
+        if let Some(value) = toggle_all {
+            for row in &mut self.rows {
+                if row.english_id.is_some() || !value {
+                    row.ai_translate = value;
+                    row.update_manual_selection(translation_enabled);
+                }
+            }
+        }
         if let Some((row_index, text)) = open_notes {
             let query = self
                 .rows
@@ -1137,11 +1201,11 @@ impl AppState {
             .show(ctx, |ui| {
                 ui.checkbox(
                     &mut input.enabled,
-                    "启用 AI 翻译（没有中文字幕时自动翻译英文字幕）",
+                    "启用 AI 翻译功能（在文件列表中逐项勾选要翻译的文件）",
                 );
                 ui.label(
                     egui::RichText::new(
-                        "提示：每部影片可在文件列表的“影片说明”列单独填写类型、剧情、人物和译名。",
+                        "提示：每部影片可在文件列表的“AI 翻译”列单独开关；\u{201c}影片说明\u{201d}列可填写类型、剧情、人物和译名。",
                     )
                     .small(),
                 );
@@ -1341,11 +1405,6 @@ impl AppState {
                     &mut input.review,
                     "对照原文审校并自动修正（质量最高，token 消耗最大）",
                 );
-                ui.checkbox(
-                    &mut input.always_translate,
-                    "即使已有中文字幕也重新翻译",
-                );
-
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("术语表文件");
@@ -1846,7 +1905,15 @@ fn draw_track_combo(
     };
     let previous = *selected;
     let enabled = !matches!(&row.status, RowStatus::Processing);
-    let auto_label = "自动翻译（AI）";
+    let none_label = if chinese {
+        if row.ai_translate {
+            "无中文字幕（AI 翻译）"
+        } else {
+            "无中文字幕"
+        }
+    } else {
+        "请选择"
+    };
     let label = selected
         .and_then(|id| {
             row.track_options
@@ -1854,25 +1921,13 @@ fn draw_track_combo(
                 .find(|track| track.id == id)
                 .map(|track| track.label.as_str())
         })
-        .unwrap_or(if chinese && translation_enabled {
-            auto_label
-        } else {
-            "请选择"
-        });
+        .unwrap_or(none_label);
     let _ = ui.add_enabled_ui(enabled, |ui| {
         egui::ComboBox::from_id_salt((kind, index))
             .selected_text(label)
             .width(220.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    selected,
-                    None,
-                    if chinese && translation_enabled {
-                        auto_label
-                    } else {
-                        "请选择"
-                    },
-                );
+                ui.selectable_value(selected, None, none_label);
                 for track in &row.track_options {
                     ui.selectable_value(selected, Some(track.id), &track.label);
                 }
@@ -2002,6 +2057,71 @@ mod tests {
                 .and_then(|name| name.to_str()),
             Some("Movie.MKV")
         );
+    }
+
+    #[test]
+    fn per_file_ai_toggle_controls_processability() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let movie = directory.path().join("English.only.mkv");
+        let mut row = FileRow::new(movie, RowStatus::Ready, 1);
+        row.english_id = Some(1);
+        row.ai_translate = false;
+
+        row.update_manual_selection(true);
+        assert_eq!(row.status, RowStatus::NeedsConfirmation);
+        assert_eq!(row.status_text(), "缺少中文字幕");
+
+        row.ai_translate = true;
+        row.update_manual_selection(true);
+        assert_eq!(row.status, RowStatus::Ready);
+
+        row.chinese_id = Some(2);
+        row.update_manual_selection(false);
+        assert_eq!(row.status, RowStatus::Ready);
+    }
+
+    #[test]
+    fn metadata_leaves_ai_translation_opt_in() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let english_only = crate::metadata::MkvMetadata {
+            tracks: vec![crate::metadata::MkvTrack {
+                id: 1,
+                track_type: "subtitles".to_owned(),
+                codec: "S_TEXT/UTF8".to_owned(),
+                properties: crate::metadata::TrackProperties {
+                    language: Some("en".to_owned()),
+                    ..Default::default()
+                },
+            }],
+        };
+        let mut row = FileRow::new(directory.path().join("Movie.mkv"), RowStatus::Ready, 1);
+
+        row.apply_metadata(english_only, true);
+        assert!(!row.ai_translate);
+        assert_eq!(row.status, RowStatus::NeedsConfirmation);
+        assert_eq!(row.status_text(), "缺少中文字幕");
+
+        row.ai_translate = true;
+        row.update_manual_selection(true);
+        assert_eq!(row.status, RowStatus::Ready);
+
+        let mut row = FileRow::new(directory.path().join("Movie.mkv"), RowStatus::Ready, 1);
+        row.apply_metadata(
+            crate::metadata::MkvMetadata {
+                tracks: vec![crate::metadata::MkvTrack {
+                    id: 1,
+                    track_type: "subtitles".to_owned(),
+                    codec: "S_TEXT/UTF8".to_owned(),
+                    properties: crate::metadata::TrackProperties {
+                        language: Some("en".to_owned()),
+                        ..Default::default()
+                    },
+                }],
+            },
+            false,
+        );
+        assert!(!row.ai_translate);
+        assert_eq!(row.status, RowStatus::NeedsConfirmation);
     }
 
     #[test]

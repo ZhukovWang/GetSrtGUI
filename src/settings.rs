@@ -136,8 +136,6 @@ pub struct TranslationConfig {
     pub auto_glossary: bool,
     pub glossary_path: Option<PathBuf>,
     pub output_mode: OutputMode,
-    /// Re-translate even when the MKV already contains a Chinese text track.
-    pub always_translate: bool,
 }
 
 impl Default for TranslationConfig {
@@ -161,7 +159,6 @@ impl Default for TranslationConfig {
             auto_glossary: true,
             glossary_path: None,
             output_mode: OutputMode::BilingualSameCue,
-            always_translate: false,
         }
     }
 }
@@ -315,7 +312,6 @@ impl fmt::Debug for TranslationConfig {
             .field("auto_glossary", &self.auto_glossary)
             .field("glossary_path", &self.glossary_path)
             .field("output_mode", &self.output_mode)
-            .field("always_translate", &self.always_translate)
             .finish()
     }
 }

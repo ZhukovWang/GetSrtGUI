@@ -77,9 +77,7 @@ pub fn process_file(
     }
 
     let translation_enabled = translation.is_some_and(|config| config.enabled);
-    let always_translate = translation.is_some_and(|config| config.always_translate);
-    let existing_chinese_id = chinese_id.filter(|_| !always_translate);
-    let chinese_track = existing_chinese_id
+    let chinese_track = chinese_id
         .map(|id| {
             metadata
                 .tracks
