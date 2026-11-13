@@ -1,7 +1,10 @@
+use crate::llm::HttpLlm;
 use crate::metadata::{MkvMetadata, is_supported_text_codec, parse_metadata};
 use crate::output::{output_path, write_new_atomic};
-use crate::subtitle::{ass, merge::combine_tracks, srt};
+use crate::settings::{OutputMode, TranslationConfig};
+use crate::subtitle::{ass, merge, merge::combine_tracks, srt};
 use crate::tools::{Cancelled, ToolPaths, process_command, run_command};
+use crate::translate::{self, TranslationProgress};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs;
@@ -14,6 +17,8 @@ pub struct ProcessReport {
     pub output: PathBuf,
     pub chinese_cues: usize,
     pub english_cues: usize,
+    pub translated_cues: usize,
+    pub warnings: Vec<String>,
 }
 
 pub fn scan_file(
@@ -34,12 +39,16 @@ pub fn scan_file(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn process_file(
     tools: &ToolPaths,
     path: &Path,
-    chinese_id: u64,
+    chinese_id: Option<u64>,
     english_id: u64,
+    translation: Option<&TranslationConfig>,
+    notes: &str,
     cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(TranslationProgress),
 ) -> Result<ProcessReport> {
     check_cancel(cancel)?;
     let target = output_path(path);
@@ -48,27 +57,18 @@ pub fn process_file(
     }
 
     log::info!(
-        "processing {} (Chinese track {chinese_id}, English track {english_id})",
-        path.display()
+        "processing {} (Chinese track {:?}, English track {english_id}, translation={})",
+        path.display(),
+        chinese_id,
+        translation.is_some_and(|config| config.enabled)
     );
 
     let metadata = scan_file(tools, path, cancel)?;
-    let chinese_track = metadata
-        .tracks
-        .iter()
-        .find(|track| track.id == chinese_id)
-        .with_context(|| format!("Chinese subtitle track {chinese_id} is missing"))?;
     let english_track = metadata
         .tracks
         .iter()
         .find(|track| track.id == english_id)
         .with_context(|| format!("English subtitle track {english_id} is missing"))?;
-    if !is_supported_text_codec(&chinese_track.codec) {
-        bail!(
-            "Chinese track {chinese_id} is not a supported text codec: {}",
-            chinese_track.codec
-        );
-    }
     if !is_supported_text_codec(&english_track.codec) {
         bail!(
             "English track {english_id} is not a supported text codec: {}",
@@ -76,14 +76,35 @@ pub fn process_file(
         );
     }
 
+    let translation_enabled = translation.is_some_and(|config| config.enabled);
+    let always_translate = translation.is_some_and(|config| config.always_translate);
+    let existing_chinese_id = chinese_id.filter(|_| !always_translate);
+    let chinese_track = existing_chinese_id
+        .map(|id| {
+            metadata
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .with_context(|| format!("Chinese subtitle track {id} is missing"))
+        })
+        .transpose()?;
+    if let Some(track) = chinese_track
+        && !is_supported_text_codec(&track.codec)
+    {
+        bail!(
+            "Chinese track {} is not a supported text codec: {}",
+            track.id,
+            track.codec
+        );
+    }
+    if chinese_track.is_none() && !translation_enabled {
+        bail!("no Chinese subtitle track; enable AI translation or choose a Chinese track");
+    }
+
     let temporary = tempfile::Builder::new()
         .prefix("get-srt-gui-")
         .tempdir()
         .context("create temporary extraction directory")?;
-    let chinese_path = temporary.path().join(format!(
-        "chinese.{}",
-        extraction_extension(&chinese_track.codec)
-    ));
     let english_path = temporary.path().join(format!(
         "english.{}",
         extraction_extension(&english_track.codec)
@@ -94,40 +115,109 @@ pub fn process_file(
     command
         .arg(path)
         .arg("tracks")
-        .arg(extraction_spec(chinese_id, &chinese_path))
         .arg(extraction_spec(english_id, &english_path));
+    let chinese_path = if let Some(track) = chinese_track {
+        let path = temporary
+            .path()
+            .join(format!("chinese.{}", extraction_extension(&track.codec)));
+        command.arg(extraction_spec(track.id, &path));
+        Some((path, track))
+    } else {
+        None
+    };
     let extraction = run_command(command, cancel)
         .with_context(|| format!("run mkvextract for {}", path.display()))?;
     ensure_success("mkvextract", &extraction)?;
 
     check_cancel(cancel)?;
-    let chinese_text = read_subtitle_text(&chinese_path, "Chinese")?;
     let english_text = read_subtitle_text(&english_path, "English")?;
-    let chinese_cues = parse_text_subtitle(&chinese_track.codec, &chinese_text)
-        .context("parse Chinese subtitles")?;
     let english_cues = parse_text_subtitle(&english_track.codec, &english_text)
         .context("parse English subtitles")?;
-    if chinese_cues.is_empty() {
-        bail!("Chinese subtitle track contains no cues");
-    }
     if english_cues.is_empty() {
         bail!("English subtitle track contains no cues");
     }
 
-    let combined = combine_tracks(&chinese_cues, &english_cues);
+    if let Some((chinese_path, chinese_track)) = chinese_path {
+        let chinese_text = read_subtitle_text(&chinese_path, "Chinese")?;
+        let chinese_cues = parse_text_subtitle(&chinese_track.codec, &chinese_text)
+            .context("parse Chinese subtitles")?;
+        if chinese_cues.is_empty() {
+            bail!("Chinese subtitle track contains no cues");
+        }
+        let combined = combine_tracks(&chinese_cues, &english_cues);
+        check_cancel(cancel)?;
+        let contents = srt::write(&combined.cues);
+        write_new_atomic(&target, &contents)?;
+        log::info!(
+            "wrote {}: {} Chinese cues, {} English cues (existing track kept separate)",
+            target.display(),
+            combined.chinese_cues,
+            combined.english_cues
+        );
+        return Ok(ProcessReport {
+            output: target,
+            chinese_cues: combined.chinese_cues,
+            english_cues: combined.english_cues,
+            translated_cues: 0,
+            warnings: Vec::new(),
+        });
+    }
+
+    let translation = translation.context("translation configuration is missing")?;
+    let client = HttpLlm::new(translation).map_err(anyhow::Error::from)?;
+    let outcome = translate::translate_english_cues(
+        &client,
+        &english_cues,
+        translation,
+        notes,
+        cancel,
+        on_progress,
+    )
+    .context("translate English subtitles")?;
     check_cancel(cancel)?;
-    let contents = srt::write(&combined.cues);
+
+    let chinese_lines = outcome
+        .chinese
+        .iter()
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let cues = match translation.output_mode {
+        OutputMode::BilingualSameCue => merge::translated_same_cue(&english_cues, &chinese_lines),
+        OutputMode::BilingualSeparate => merge::translated_separate(&english_cues, &chinese_lines),
+        OutputMode::ChineseOnly => merge::translated_chinese_only(&english_cues, &chinese_lines),
+    }
+    .context("combine translated subtitles")?;
+    check_cancel(cancel)?;
+    let contents = srt::write(&cues);
     write_new_atomic(&target, &contents)?;
+
+    for warning in &outcome.warnings {
+        log::warn!("{}: {warning}", path.display());
+    }
     log::info!(
-        "wrote {}: {} Chinese cues, {} English cues (kept separate)",
+        "wrote {}: {} English cues, {} translated cues, {} batches{}",
         target.display(),
-        combined.chinese_cues,
-        combined.english_cues
+        english_cues.len(),
+        outcome.stats.translated_cues,
+        outcome.stats.batches,
+        if outcome.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(", {} warning(s)", outcome.warnings.len())
+        }
     );
     Ok(ProcessReport {
         output: target,
-        chinese_cues: combined.chinese_cues,
-        english_cues: combined.english_cues,
+        chinese_cues: outcome.stats.translated_cues,
+        english_cues: english_cues.len(),
+        translated_cues: outcome.stats.translated_cues,
+        warnings: outcome.warnings,
     })
 }
 
@@ -287,8 +377,17 @@ mod tests {
             mkvextract: PathBuf::from("missing-mkvextract.exe"),
         };
 
-        let error = process_file(&tools, Path::new("missing.mkv"), 0, 1, Some(&cancel))
-            .expect_err("must be cancelled");
+        let error = process_file(
+            &tools,
+            Path::new("missing.mkv"),
+            None,
+            1,
+            None,
+            "",
+            Some(&cancel),
+            &mut |_| {},
+        )
+        .expect_err("must be cancelled");
 
         assert!(error.downcast_ref::<Cancelled>().is_some());
     }

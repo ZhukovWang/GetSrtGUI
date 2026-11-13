@@ -1,22 +1,33 @@
-use crate::jobs::JobEvent::{Cancelled, Failed, Finished, Started};
+use crate::jobs::JobEvent::{Cancelled, Failed, Finished, Progress, Started};
 use crate::pipeline::{ProcessReport, process_file};
+use crate::settings::TranslationConfig;
 use crate::tools::{Cancelled as CancelledError, ToolPaths};
+use crate::translate::TranslationProgress;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobRequest {
     pub source: PathBuf,
-    pub chinese_id: u64,
+    pub chinese_id: Option<u64>,
     pub english_id: u64,
+    pub translation: Option<TranslationConfig>,
+    pub notes: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum JobEvent {
     Started {
         index: usize,
         source: PathBuf,
+    },
+    Progress {
+        index: usize,
+        source: PathBuf,
+        stage: &'static str,
+        done: usize,
+        total: usize,
     },
     Finished {
         index: usize,
@@ -66,12 +77,26 @@ pub fn spawn(
                 });
                 continue;
             }
+            let progress_source = request.source.clone();
+            let progress_sender = sender.clone();
+            let mut on_progress = move |progress: TranslationProgress| {
+                let _ = progress_sender.send(Progress {
+                    index,
+                    source: progress_source.clone(),
+                    stage: progress.stage,
+                    done: progress.done,
+                    total: progress.total,
+                });
+            };
             let event = match process_file(
                 &tools,
                 &request.source,
                 request.chinese_id,
                 request.english_id,
+                request.translation.as_ref(),
+                &request.notes,
                 Some(cancel.as_ref()),
+                &mut on_progress,
             ) {
                 Ok(report) => {
                     log::info!(
@@ -128,8 +153,10 @@ mod tests {
             },
             vec![JobRequest {
                 source: PathBuf::from("missing.mkv"),
-                chinese_id: 0,
+                chinese_id: Some(0),
                 english_id: 1,
+                translation: None,
+                notes: String::new(),
             }],
             cancel.clone(),
         );

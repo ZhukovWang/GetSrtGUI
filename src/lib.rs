@@ -1,9 +1,14 @@
 pub mod app;
 pub mod jobs;
+pub mod llm;
 pub mod logging;
 pub mod metadata;
+pub mod movie_info;
+pub mod notes;
 pub mod output;
 pub mod pipeline;
+pub mod secrets;
 pub mod settings;
 pub mod subtitle;
 pub mod tools;
+pub mod translate;

@@ -114,6 +114,7 @@ fn run_version(executable: &Path, name: &str) -> Result<()> {
 }
 
 pub(crate) fn process_command(executable: &Path) -> Command {
+    #[allow(unused_mut)]
     let mut command = Command::new(executable);
     #[cfg(windows)]
     {

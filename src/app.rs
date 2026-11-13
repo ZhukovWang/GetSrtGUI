@@ -1,9 +1,13 @@
 use crate::jobs::{JobEvent, JobRequest, spawn as spawn_jobs};
+use crate::llm::HttpLlm;
 use crate::metadata::{MkvMetadata, MkvTrack, subtitle_tracks, suggest_tracks};
+use crate::movie_info::MovieInfo;
 use crate::pipeline::scan_file;
-use crate::settings::{AppConfig, config_path, load_from, save_to};
+use crate::settings::{
+    AppConfig, MetadataConfig, OutputMode, TranslationConfig, config_path, load_from, save_to,
+};
 use crate::tools::{ToolPaths, discover_tools, validate_tool_dir};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -74,11 +78,15 @@ struct FileRow {
     status: RowStatus,
     error: Option<String>,
     warnings: Vec<String>,
+    progress_note: Option<String>,
+    /// Per-file translation brief loaded from `Movie.notes.txt`.
+    notes: String,
     scan_token: u64,
 }
 
 impl FileRow {
     fn new(source: PathBuf, status: RowStatus, scan_token: u64) -> Self {
+        let notes = crate::notes::load(&source);
         Self {
             source,
             metadata: None,
@@ -88,11 +96,13 @@ impl FileRow {
             status,
             error: None,
             warnings: Vec::new(),
+            progress_note: None,
+            notes,
             scan_token,
         }
     }
 
-    fn apply_metadata(&mut self, metadata: MkvMetadata) {
+    fn apply_metadata(&mut self, metadata: MkvMetadata, translation_enabled: bool) {
         let suggestion = suggest_tracks(&metadata);
         log::info!(
             "{}: selected Chinese track {:?}, English track {:?}",
@@ -106,7 +116,7 @@ impl FileRow {
             .collect();
         self.chinese_id = suggestion.chinese;
         self.english_id = suggestion.english;
-        self.status = if suggestion.needs_confirmation {
+        self.status = if suggestion.needs_confirmation && !self.can_translate(translation_enabled) {
             RowStatus::NeedsConfirmation
         } else {
             RowStatus::Ready
@@ -123,8 +133,12 @@ impl FileRow {
         self.metadata = Some(metadata);
     }
 
-    fn update_manual_selection(&mut self) {
-        if self.chinese_id.is_some() && self.english_id.is_some() {
+    fn can_translate(&self, translation_enabled: bool) -> bool {
+        translation_enabled && self.english_id.is_some() && self.chinese_id.is_none()
+    }
+
+    fn update_manual_selection(&mut self, translation_enabled: bool) {
+        if self.english_id.is_some() && (self.chinese_id.is_some() || translation_enabled) {
             self.status = RowStatus::Ready;
             self.error = None;
         } else {
@@ -135,6 +149,11 @@ impl FileRow {
     /// Status text shown in the table. Failures and skips carry a short reason
     /// so the user does not have to hover or open the log for the common cases.
     fn status_text(&self) -> String {
+        if self.status == RowStatus::Processing
+            && let Some(note) = &self.progress_note
+        {
+            return note.clone();
+        }
         match (&self.status, self.error.as_deref()) {
             (RowStatus::Failed, Some(error)) => {
                 format!("失败：{}", summarize_error(error, STATUS_REASON_CHARS))
@@ -156,6 +175,15 @@ struct FailureInfo {
     error: String,
 }
 
+struct NotesEditor {
+    row_index: usize,
+    text: String,
+    error: Option<String>,
+    query: String,
+    lookup_status: String,
+    lookup_result: Option<MovieInfo>,
+}
+
 struct ScanEvent {
     index: usize,
     scan_token: u64,
@@ -170,6 +198,14 @@ pub struct AppState {
     tool_directory_input: String,
     tool_status: String,
     show_tool_settings: bool,
+    show_translation_settings: bool,
+    translation_input: TranslationConfig,
+    translation_status: String,
+    translation_probe: Option<Receiver<std::result::Result<Vec<String>, String>>>,
+    metadata_input: MetadataConfig,
+    metadata_lookup: Option<Receiver<std::result::Result<MovieInfo, String>>>,
+    metadata_lookup_row: Option<usize>,
+    notes_editor: Option<NotesEditor>,
     last_status: String,
     last_failure: Option<FailureInfo>,
     running: bool,
@@ -202,7 +238,27 @@ impl AppState {
             path.display(),
             config.mkvtoolnix_dir
         );
+        log::info!("translation settings: {:?}", config.translation);
+        log::info!("metadata settings: {:?}", config.metadata);
         let tool_status = "正在检测 MKVToolNix...".to_owned();
+        let translation_input = config.translation.clone();
+        let metadata_input = config.metadata.clone();
+        let secret_warnings = config.secret_warnings.clone();
+        let initial_status = if secret_warnings.is_empty() {
+            "拖入 MKV 文件或使用上方按钮添加".to_owned()
+        } else {
+            secret_warnings.join("；")
+        };
+        let translation_status = if !secret_warnings.is_empty() {
+            secret_warnings.join("；")
+        } else if translation_input.enabled {
+            format!(
+                "AI 翻译已启用：{} / {}",
+                translation_input.provider, translation_input.model
+            )
+        } else {
+            "AI 翻译未启用".to_owned()
+        };
         Self {
             rows: Vec::new(),
             config_path: path,
@@ -215,7 +271,15 @@ impl AppState {
             tools: None,
             tool_status,
             show_tool_settings: false,
-            last_status: "拖入 MKV 文件或使用上方按钮添加".to_owned(),
+            show_translation_settings: false,
+            translation_input,
+            translation_status,
+            translation_probe: None,
+            metadata_input,
+            metadata_lookup: None,
+            metadata_lookup_row: None,
+            notes_editor: None,
+            last_status: initial_status,
             last_failure: None,
             running: false,
             progress_total: 0,
@@ -272,6 +336,84 @@ impl AppState {
             Err(TryRecvError::Disconnected) => {
                 log::error!("MKVToolNix discovery thread ended without a result");
                 self.apply_discovered_tools(None);
+            }
+        }
+    }
+
+    fn handle_translation_probe(&mut self) {
+        let Some(receiver) = self.translation_probe.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(models)) => {
+                if models.is_empty() {
+                    self.translation_status =
+                        "连接成功（服务端未返回模型列表，请确认模型名称）".to_owned();
+                    log::info!("translation connection probe succeeded without a model list");
+                } else {
+                    let preview = models
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.translation_status = if models.len() > 5 {
+                        format!("连接成功，共 {} 个模型（如 {} 等）", models.len(), preview)
+                    } else {
+                        format!("连接成功，可用模型：{preview}")
+                    };
+                    log::info!(
+                        "translation connection probe succeeded: {} models",
+                        models.len()
+                    );
+                }
+            }
+            Ok(Err(error)) => {
+                log::warn!("translation connection probe failed: {error}");
+                self.translation_status = format!("连接失败：{error}");
+            }
+            Err(TryRecvError::Empty) => {
+                self.translation_probe = Some(receiver);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.translation_status = "连接检测线程异常结束".to_owned();
+            }
+        }
+    }
+
+    fn handle_metadata_lookup(&mut self) {
+        let Some(receiver) = self.metadata_lookup.take() else {
+            return;
+        };
+        let lookup_row = self.metadata_lookup_row.take();
+        match receiver.try_recv() {
+            Ok(result) => {
+                if let Some(editor) = self.notes_editor.as_mut()
+                    && lookup_row == Some(editor.row_index)
+                {
+                    match result {
+                        Ok(info) => {
+                            editor.lookup_status =
+                                format!("匹配到：{}，确认后可填入说明", info.summary());
+                            editor.lookup_result = Some(info);
+                        }
+                        Err(error) => {
+                            log::warn!("TMDB lookup failed: {error}");
+                            editor.lookup_status = format!("获取失败：{error}");
+                        }
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                self.metadata_lookup = Some(receiver);
+                self.metadata_lookup_row = lookup_row;
+            }
+            Err(TryRecvError::Disconnected) => {
+                if let Some(editor) = self.notes_editor.as_mut()
+                    && lookup_row == Some(editor.row_index)
+                {
+                    editor.lookup_status = "TMDB 查询线程异常结束".to_owned();
+                }
             }
         }
     }
@@ -372,32 +514,61 @@ impl AppState {
             return;
         };
 
+        let translation_enabled = self.config.translation.enabled;
+        let translation = translation_enabled.then(|| self.config.translation.clone());
+        let translation_needed = translation.as_ref().is_some_and(|config| {
+            config.always_translate
+                || self
+                    .rows
+                    .iter()
+                    .any(|row| row.english_id.is_some() && row.chinese_id.is_none())
+        });
+        if translation_needed
+            && let Some(config) = &translation
+            && let Err(error) = config.validate_for_run()
+        {
+            self.last_status = format!("翻译设置不完整：{error}");
+            self.translation_status = format!("无法开始：{error}");
+            self.translation_input = self.config.translation.clone();
+            self.show_translation_settings = true;
+            return;
+        }
+
         let mut requests = Vec::new();
         let mut row_indices = Vec::new();
         for (index, row) in self.rows.iter_mut().enumerate() {
-            match (row.chinese_id, row.english_id) {
-                (Some(chinese_id), Some(english_id)) => {
-                    requests.push(JobRequest {
-                        source: row.source.clone(),
-                        chinese_id,
-                        english_id,
-                    });
-                    row_indices.push(index);
-                    row.status = RowStatus::Processing;
-                    row.error = None;
-                }
-                _ => {
-                    log::warn!(
-                        "skipping {}: missing Chinese or English subtitle track",
-                        row.source.display()
-                    );
-                    row.status = RowStatus::Skipped;
-                    row.error = Some("缺少中文或英文字幕轨道".to_owned());
-                }
+            let Some(english_id) = row.english_id else {
+                log::warn!(
+                    "skipping {}: missing English subtitle track",
+                    row.source.display()
+                );
+                row.status = RowStatus::Skipped;
+                row.error = Some("缺少英文字幕轨道".to_owned());
+                continue;
+            };
+            if row.chinese_id.is_none() && !translation_enabled {
+                log::warn!(
+                    "skipping {}: missing Chinese track and AI translation is disabled",
+                    row.source.display()
+                );
+                row.status = RowStatus::Skipped;
+                row.error = Some("缺少中文字幕轨道，且未启用 AI 翻译".to_owned());
+                continue;
             }
+            requests.push(JobRequest {
+                source: row.source.clone(),
+                chinese_id: row.chinese_id,
+                english_id,
+                translation: translation.clone(),
+                notes: row.notes.clone(),
+            });
+            row_indices.push(index);
+            row.status = RowStatus::Processing;
+            row.error = None;
+            row.progress_note = None;
         }
         if requests.is_empty() {
-            self.last_status = "没有可处理的文件，请先选择中英文轨道".to_owned();
+            self.last_status = "没有可处理的文件，请先选择英文字幕轨道".to_owned();
             return;
         }
 
@@ -405,7 +576,7 @@ impl AppState {
         self.cancel = Some(cancel.clone());
         self.job_row_indices = row_indices;
         log::info!(
-            "starting job batch with {} file(s)",
+            "starting job batch with {} file(s), translation={translation_enabled}",
             self.job_row_indices.len()
         );
         self.job_rx = Some(spawn_jobs(tools, requests, cancel));
@@ -416,7 +587,11 @@ impl AppState {
         self.progress_skipped = 0;
         self.progress_cancelled = 0;
         self.last_failure = None;
-        self.last_status = "开始生成双语字幕".to_owned();
+        self.last_status = if translation_enabled && translation_needed {
+            "开始翻译并生成双语字幕".to_owned()
+        } else {
+            "开始生成双语字幕".to_owned()
+        };
         ctx.request_repaint();
     }
 
@@ -424,7 +599,7 @@ impl AppState {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
             log::info!("cancellation requested");
-            self.last_status = "正在取消，将终止当前命令".to_owned();
+            self.last_status = "正在取消；当前网络请求会在超时或完成后停止".to_owned();
         }
     }
 
@@ -480,6 +655,8 @@ impl AppState {
 
     pub fn handle_events(&mut self) {
         self.handle_tool_discovery();
+        self.handle_translation_probe();
+        self.handle_metadata_lookup();
         self.handle_scan_events();
         self.handle_job_events();
     }
@@ -504,7 +681,9 @@ impl AppState {
                         continue;
                     }
                     match event.result {
-                        Ok(metadata) => row.apply_metadata(metadata),
+                        Ok(metadata) => {
+                            row.apply_metadata(metadata, self.config.translation.enabled)
+                        }
                         Err(error) => {
                             log::error!("scan failed for {}: {error}", row.source.display());
                             let file_name = file_name(&row.source);
@@ -578,6 +757,7 @@ impl AppState {
     fn apply_job_event(&mut self, event: JobEvent) {
         let index = match &event {
             JobEvent::Started { index, .. }
+            | JobEvent::Progress { index, .. }
             | JobEvent::Finished { index, .. }
             | JobEvent::Failed { index, .. }
             | JobEvent::Cancelled { index, .. } => *index,
@@ -591,14 +771,31 @@ impl AppState {
         match event {
             JobEvent::Started { .. } => {
                 row.status = RowStatus::Processing;
+                row.progress_note = Some("处理中".to_owned());
                 log::info!("started {}", row.source.display());
+            }
+            JobEvent::Progress {
+                stage, done, total, ..
+            } => {
+                row.status = RowStatus::Processing;
+                row.progress_note = Some(format!("{stage}中 {done}/{total}"));
             }
             JobEvent::Finished { report, .. } => {
                 row.status = RowStatus::Finished;
                 row.error = None;
+                row.progress_note = None;
+                row.warnings.extend(report.warnings.iter().cloned());
                 self.progress_done += 1;
                 log::info!("finished {}", report.output.display());
-                self.last_status = format!("已生成 {}", report.output.display());
+                self.last_status = if report.translated_cues > 0 {
+                    format!(
+                        "已生成 {}（翻译 {} 条）",
+                        report.output.display(),
+                        report.translated_cues
+                    )
+                } else {
+                    format!("已生成 {}", report.output.display())
+                };
             }
             JobEvent::Failed { error, .. } => {
                 let skipped = is_existing_output_error(&error);
@@ -608,6 +805,7 @@ impl AppState {
                     RowStatus::Failed
                 };
                 row.error = Some(error.clone());
+                row.progress_note = None;
                 let file_name = file_name(&row.source);
                 self.progress_done += 1;
                 if skipped {
@@ -627,6 +825,7 @@ impl AppState {
             JobEvent::Cancelled { .. } => {
                 let source = row.source.display().to_string();
                 row.status = RowStatus::Cancelled;
+                row.progress_note = None;
                 self.progress_done += 1;
                 self.progress_cancelled += 1;
                 log::info!("cancelled {source}");
@@ -696,6 +895,7 @@ impl AppState {
             row.status = RowStatus::AwaitingScan;
             row.error = None;
             row.warnings.clear();
+            row.progress_note = None;
             row.scan_token = token;
             token = token.wrapping_add(1);
         }
@@ -736,6 +936,13 @@ impl AppState {
             {
                 self.show_tool_settings = true;
             }
+            if ui
+                .add_enabled(!self.is_busy(), egui::Button::new("翻译设置"))
+                .clicked()
+            {
+                self.translation_input = self.config.translation.clone();
+                self.show_translation_settings = true;
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.running {
@@ -766,15 +973,17 @@ impl AppState {
             return;
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut open_notes: Option<(usize, String)> = None;
+        egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("file_table")
                 .striped(true)
-                .num_columns(4)
+                .num_columns(5)
                 .spacing([18.0, 10.0])
                 .show(ui, |ui| {
                     ui.strong("文件");
                     ui.strong("中文字幕");
                     ui.strong("英文字幕");
+                    ui.strong("影片说明");
                     ui.strong("状态");
                     ui.end_row();
 
@@ -786,8 +995,34 @@ impl AppState {
                             .unwrap_or("<无法显示文件名>");
                         ui.label(file_name)
                             .on_hover_text(row.source.display().to_string());
-                        draw_track_combo(ui, index, "zh", row, true);
-                        draw_track_combo(ui, index, "en", row, false);
+                        draw_track_combo(
+                            ui,
+                            index,
+                            "zh",
+                            row,
+                            true,
+                            self.config.translation.enabled,
+                        );
+                        draw_track_combo(
+                            ui,
+                            index,
+                            "en",
+                            row,
+                            false,
+                            self.config.translation.enabled,
+                        );
+                        let notes_button = if row.notes.trim().is_empty() {
+                            "添加"
+                        } else {
+                            "编辑"
+                        };
+                        let mut notes_response = ui.small_button(notes_button);
+                        if !row.notes.trim().is_empty() {
+                            notes_response = notes_response.on_hover_text(row.notes.clone());
+                        }
+                        if notes_response.clicked() {
+                            open_notes = Some((index, row.notes.clone()));
+                        }
                         let status = ui.label(
                             egui::RichText::new(row.status_text())
                                 .color(row.status.color())
@@ -807,6 +1042,23 @@ impl AppState {
                     }
                 });
         });
+        if let Some((row_index, text)) = open_notes {
+            let query = self
+                .rows
+                .get(row_index)
+                .and_then(|row| row.source.file_stem())
+                .and_then(|stem| stem.to_str())
+                .map(|stem| crate::movie_info::clean_filename(stem).0)
+                .unwrap_or_default();
+            self.notes_editor = Some(NotesEditor {
+                row_index,
+                text,
+                error: None,
+                query,
+                lookup_status: String::new(),
+                lookup_result: None,
+            });
+        }
     }
 
     fn draw_tool_settings(&mut self, ctx: &egui::Context) {
@@ -856,12 +1108,654 @@ impl AppState {
             });
         self.show_tool_settings = open && !close_after_save;
     }
+
+    fn draw_translation_settings(&mut self, ctx: &egui::Context) {
+        if !self.show_translation_settings {
+            return;
+        }
+        let mut open = self.show_translation_settings;
+        let mut save_clicked = false;
+        let mut probe_clicked = false;
+        let probing = self.translation_probe.is_some();
+        let config_path = self.config_path.display().to_string();
+        let log_path = crate::logging::path().map(|path| path.display().to_string());
+        let mut open_log = false;
+        let status = &self.translation_status;
+        let input = &mut self.translation_input;
+        let metadata = &mut self.metadata_input;
+        let mut glossary_text = input
+            .glossary_path
+            .as_deref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+
+        egui::Window::new("AI 翻译与影片资料设置")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                ui.checkbox(
+                    &mut input.enabled,
+                    "启用 AI 翻译（没有中文字幕时自动翻译英文字幕）",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "提示：每部影片可在文件列表的“影片说明”列单独填写类型、剧情、人物和译名。",
+                    )
+                    .small(),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("translation_connection")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("服务商");
+                        let previous = input.provider.clone();
+                        egui::ComboBox::from_id_salt("translation_provider")
+                            .selected_text(match input.provider.as_str() {
+                                "deepseek" => "DeepSeek",
+                                "openai" => "OpenAI",
+                                "ollama" => "Ollama 本地",
+                                _ => "自定义 OpenAI 兼容",
+                            })
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut input.provider,
+                                    "deepseek".to_owned(),
+                                    "DeepSeek",
+                                );
+                                ui.selectable_value(
+                                    &mut input.provider,
+                                    "openai".to_owned(),
+                                    "OpenAI",
+                                );
+                                ui.selectable_value(
+                                    &mut input.provider,
+                                    "ollama".to_owned(),
+                                    "Ollama 本地",
+                                );
+                                ui.selectable_value(
+                                    &mut input.provider,
+                                    "custom".to_owned(),
+                                    "自定义 OpenAI 兼容",
+                                );
+                            });
+                        if input.provider != previous {
+                            let provider = input.provider.clone();
+                            input.apply_provider_preset(&provider);
+                        }
+                        ui.end_row();
+
+                        ui.label("Base URL");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut input.base_url)
+                                .desired_width(470.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("模型");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut input.model).desired_width(470.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("API Key");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut input.api_key)
+                                .password(true)
+                                .hint_text("可留空，改用下面的环境变量")
+                                .desired_width(470.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("或环境变量");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut input.api_key_env)
+                                .hint_text("DEEPSEEK_API_KEY")
+                                .desired_width(470.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("目标语言");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut input.target_language)
+                                .desired_width(200.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("输出形式");
+                        egui::ComboBox::from_id_salt("translation_output_mode")
+                            .selected_text(input.output_mode.label())
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut input.output_mode,
+                                    OutputMode::BilingualSameCue,
+                                    OutputMode::BilingualSameCue.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut input.output_mode,
+                                    OutputMode::BilingualSeparate,
+                                    OutputMode::BilingualSeparate.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut input.output_mode,
+                                    OutputMode::ChineseOnly,
+                                    OutputMode::ChineseOnly.label(),
+                                );
+                            });
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.collapsing("影片资料（TMDB，可选）", |ui| {
+                    ui.label(concat!(
+                        "用于“影片说明”里的自动查询。到 TMDB 免费注册并申请 API Key 后填入；",
+                        "不需要自动查询时可以留空。",
+                    ));
+                    egui::Grid::new("tmdb_connection")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("TMDB API Key");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut metadata.tmdb_api_key)
+                                    .password(true)
+                                    .hint_text("可留空，改用环境变量")
+                                    .desired_width(380.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("或环境变量");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut metadata.tmdb_api_key_env)
+                                    .hint_text("TMDB_API_KEY")
+                                    .desired_width(380.0),
+                            );
+                            ui.end_row();
+                        });
+                });
+
+                ui.add_space(6.0);
+                ui.collapsing("高级参数", |ui| {
+                    egui::Grid::new("translation_advanced")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("每批字幕条数");
+                            ui.add(
+                                egui::DragValue::new(&mut input.batch_cues)
+                                    .range(1..=200)
+                                    .suffix(" 条"),
+                            );
+                            ui.end_row();
+
+                            ui.label("上下文条数");
+                            ui.add(
+                                egui::DragValue::new(&mut input.context_cues)
+                                    .range(0..=20)
+                                    .suffix(" 条"),
+                            );
+                            ui.end_row();
+
+                            ui.label("请求超时");
+                            ui.add(
+                                egui::DragValue::new(&mut input.timeout_seconds)
+                                    .range(10..=600)
+                                    .suffix(" 秒"),
+                            );
+                            ui.end_row();
+
+                            ui.label("传输重试次数");
+                            ui.add(
+                                egui::DragValue::new(&mut input.max_retries).range(0..=10),
+                            );
+                            ui.end_row();
+
+                            ui.label("最大输出 tokens");
+                            ui.add(
+                                egui::DragValue::new(&mut input.max_output_tokens)
+                                    .range(512..=32_768),
+                            );
+                            ui.end_row();
+
+                            ui.label("temperature");
+                            ui.add(
+                                egui::DragValue::new(&mut input.temperature)
+                                    .range(0.0..=2.0)
+                                    .speed(0.05),
+                            );
+                            ui.end_row();
+                        });
+                });
+
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut input.auto_glossary,
+                    "全片预分析：生成剧情摘要 + 人物/术语表",
+                );
+                ui.checkbox(&mut input.polish, "二次润色（更自然，token 约翻倍）");
+                ui.checkbox(
+                    &mut input.review,
+                    "对照原文审校并自动修正（质量最高，token 消耗最大）",
+                );
+                ui.checkbox(
+                    &mut input.always_translate,
+                    "即使已有中文字幕也重新翻译",
+                );
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("术语表文件");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut glossary_text)
+                            .hint_text("可选：JSON 或每行“英文 = 中文”")
+                            .desired_width(400.0),
+                    );
+                    if ui.button("浏览").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("术语表", &["json", "txt", "tsv"])
+                            .pick_file()
+                    {
+                        glossary_text = path.display().to_string();
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!probing, egui::Button::new("检测连接"))
+                        .clicked()
+                    {
+                        probe_clicked = true;
+                    }
+                    if ui.button("保存设置").clicked() {
+                        save_clicked = true;
+                    }
+                    if probing {
+                        ui.spinner();
+                    }
+                });
+                ui.separator();
+                ui.label(status);
+                ui.label(format!("配置文件：{config_path}"));
+                if let Some(log_path) = &log_path {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("日志文件：{log_path}"));
+                        if ui.button("打开日志").clicked() {
+                            open_log = true;
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Key 使用 Windows DPAPI 加密后写入 config.json，只能由当前 Windows 用户在当前电脑解密；换电脑或换用户后需要重新填写。也可以留空 Key，改用环境变量。",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(140, 100, 30)),
+                );
+            });
+
+        self.show_translation_settings = open;
+        self.translation_input.glossary_path = if glossary_text.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(glossary_text.trim()))
+        };
+        if open_log {
+            crate::logging::open_log();
+        }
+        if probe_clicked {
+            self.start_translation_probe();
+        }
+        if save_clicked {
+            match self.save_translation_settings() {
+                Ok(()) => {}
+                Err(error) => self.translation_status = format!("保存失败：{error}"),
+            }
+        }
+    }
+
+    fn draw_notes_editor(&mut self, ctx: &egui::Context) {
+        let Some(row_index) = self.notes_editor.as_ref().map(|editor| editor.row_index) else {
+            return;
+        };
+        let Some(source) = self.rows.get(row_index).map(|row| row.source.clone()) else {
+            self.notes_editor = None;
+            return;
+        };
+        let notes_path = crate::notes::path(&source);
+        let lookup_running = self.metadata_lookup.is_some();
+        let Some(editor) = self.notes_editor.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut save_clicked = false;
+        let mut clear_clicked = false;
+        let mut cancel_clicked = false;
+        let mut lookup_clicked = false;
+        let mut fill_clicked = false;
+
+        egui::Window::new("影片说明 / 翻译注解")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_width(660.0)
+            .show(ctx, |ui| {
+                ui.label(format!("文件：{}", source.display()));
+                ui.label(concat!(
+                    "可以写：类型、剧情、主要人物、人物关系、名字译法、语气和风格要求。\n",
+                    "这些内容会作为高优先级上下文，传给全片预分析、翻译、润色和审校。",
+                ));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut editor.text)
+                        .desired_rows(12)
+                        .desired_width(620.0)
+                        .hint_text(concat!(
+                            "例如：\n",
+                            "科幻动作片。主角 Neo 是黑客，中文名统一用「尼奥」。\n",
+                            "Trinity 译「崔妮蒂」，Morpheus 译「墨菲斯」。\n",
+                            "对白偏冷峻，不要过度口语化。",
+                        )),
+                );
+                if let Some(error) = &editor.error {
+                    ui.label(
+                        egui::RichText::new(error)
+                            .color(RowStatus::Failed.color())
+                            .small(),
+                    );
+                }
+
+                ui.separator();
+                ui.label("从 TMDB 自动获取影片资料");
+                ui.horizontal(|ui| {
+                    ui.label("搜索片名");
+                    ui.add(egui::TextEdit::singleline(&mut editor.query).desired_width(300.0));
+                    if ui
+                        .add_enabled(!lookup_running, egui::Button::new("获取 TMDB 资料"))
+                        .clicked()
+                    {
+                        lookup_clicked = true;
+                    }
+                    if lookup_running {
+                        ui.spinner();
+                    }
+                });
+                if !editor.lookup_status.trim().is_empty() {
+                    ui.label(
+                        egui::RichText::new(&editor.lookup_status)
+                            .small()
+                            .color(egui::Color32::from_rgb(70, 100, 150)),
+                    );
+                }
+                if let Some(info) = &editor.lookup_result {
+                    ui.label(
+                        egui::RichText::new(info.summary())
+                            .strong()
+                            .color(egui::Color32::from_rgb(36, 128, 86)),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("填入说明").clicked() {
+                            fill_clicked = true;
+                        }
+                        if ui.button("放弃").clicked() {
+                            editor.lookup_result = None;
+                            editor.lookup_status = "已放弃本次查询结果".to_owned();
+                        }
+                    });
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "TMDB 资料会先显示匹配结果，确认后才填入；请检查人物译名和剧情是否符合。",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(140, 100, 30)),
+                );
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save_clicked = true;
+                    }
+                    if ui.button("清空").clicked() {
+                        clear_clicked = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+                ui.separator();
+                ui.label(format!("保存位置：{}", notes_path.display()));
+                ui.label(
+                    egui::RichText::new(
+                        "也可以直接在 MKV 旁边创建同名 .notes.txt，程序添加文件时会自动读取。",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(140, 100, 30)),
+                );
+            });
+
+        if lookup_clicked {
+            self.start_metadata_lookup();
+        }
+        if fill_clicked {
+            self.fill_notes_from_lookup();
+        }
+        if clear_clicked {
+            if let Some(editor) = self.notes_editor.as_mut() {
+                editor.text.clear();
+            }
+            save_clicked = true;
+        }
+        if save_clicked {
+            match self.save_notes_editor() {
+                Ok(()) => {}
+                Err(error) => {
+                    if let Some(editor) = self.notes_editor.as_mut() {
+                        editor.error = Some(format!("保存失败：{error}"));
+                    }
+                }
+            }
+        }
+        if !open || cancel_clicked {
+            self.notes_editor = None;
+            self.metadata_lookup = None;
+            self.metadata_lookup_row = None;
+        }
+    }
+
+    fn save_notes_editor(&mut self) -> Result<()> {
+        let Some(editor) = self.notes_editor.as_ref() else {
+            return Ok(());
+        };
+        let row_index = editor.row_index;
+        let text = editor.text.trim().to_owned();
+        let source = self
+            .rows
+            .get(row_index)
+            .map(|row| row.source.clone())
+            .context("影片说明对应的文件已不存在")?;
+        crate::notes::save(&source, &text)
+            .with_context(|| format!("保存影片说明 {}", source.display()))?;
+        if let Some(row) = self.rows.get_mut(row_index) {
+            row.notes = text.clone();
+        }
+        self.notes_editor = None;
+        self.metadata_lookup = None;
+        self.metadata_lookup_row = None;
+        self.last_status = if text.is_empty() {
+            format!("已清除影片说明：{}", file_name(&source))
+        } else {
+            format!("已保存影片说明：{}", file_name(&source))
+        };
+        Ok(())
+    }
+
+    fn start_metadata_lookup(&mut self) {
+        if self.metadata_lookup.is_some() {
+            return;
+        }
+        let Some(editor) = self.notes_editor.as_ref() else {
+            return;
+        };
+        let query = editor.query.trim().to_owned();
+        if query.is_empty() {
+            if let Some(editor) = self.notes_editor.as_mut() {
+                editor.lookup_status = "请先填写要搜索的片名".to_owned();
+            }
+            return;
+        }
+        let Some(api_key) = self.metadata_input.api_key_value() else {
+            if let Some(editor) = self.notes_editor.as_mut() {
+                editor.lookup_status =
+                    "请先在“翻译设置 → 影片资料（TMDB）”里填写 TMDB API Key".to_owned();
+            }
+            return;
+        };
+        let Some(row_index) = self.notes_editor.as_ref().map(|editor| editor.row_index) else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.metadata_lookup = Some(receiver);
+        self.metadata_lookup_row = Some(row_index);
+        if let Some(editor) = self.notes_editor.as_mut() {
+            editor.lookup_status = "正在查询 TMDB...".to_owned();
+            editor.lookup_result = None;
+        }
+        log::info!("looking up TMDB metadata for {query}");
+        std::thread::spawn(move || {
+            let result =
+                crate::movie_info::lookup(&query, &api_key).map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+    }
+
+    fn fill_notes_from_lookup(&mut self) {
+        let Some(info) = self
+            .notes_editor
+            .as_ref()
+            .and_then(|editor| editor.lookup_result.clone())
+        else {
+            return;
+        };
+        let generated = info.to_note();
+        if let Some(editor) = self.notes_editor.as_mut() {
+            if let Some(position) = editor.text.find("【TMDB 资料】") {
+                editor.text.truncate(position);
+                editor.text = editor.text.trim_end().to_owned();
+                if !editor.text.is_empty() {
+                    editor.text.push_str("\n\n");
+                }
+                editor.text.push_str(&generated);
+            } else if editor.text.trim().is_empty() {
+                editor.text = generated;
+            } else {
+                editor.text = format!("{}\n\n{}", editor.text.trim_end(), generated);
+            }
+            editor.lookup_result = None;
+            editor.lookup_status = "已填入说明，请检查后保存".to_owned();
+        }
+    }
+
+    fn start_translation_probe(&mut self) {
+        if self.translation_probe.is_some() {
+            return;
+        }
+        let config = self.translation_input.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.translation_probe = Some(receiver);
+        self.translation_status = "正在检测 API 连接...".to_owned();
+        log::info!(
+            "probing translation endpoint {} with model {}",
+            config.base_url,
+            config.model
+        );
+        std::thread::spawn(move || {
+            let result = match HttpLlm::new(&config) {
+                Ok(client) => client.list_models().map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(result);
+        });
+    }
+
+    pub fn save_translation_settings(&mut self) -> Result<()> {
+        if self.running {
+            bail!("正在处理文件，暂时不能修改翻译设置");
+        }
+        self.translation_input.validate_connection_fields()?;
+        if self.translation_input.enabled
+            && !self.translation_input.has_api_key()
+            && !self.translation_input.is_local_provider()
+        {
+            log::warn!("translation enabled without an API key");
+        }
+        if let Some(path) = &self.translation_input.glossary_path
+            && !path.as_os_str().is_empty()
+            && !path.is_file()
+        {
+            bail!("术语表文件不存在：{}", path.display());
+        }
+        let mut next = self.config.clone();
+        next.translation = self.translation_input.clone();
+        next.metadata = self.metadata_input.clone();
+        next.secret_warnings.clear();
+        save_to(&self.config_path, &next)?;
+        self.config = next;
+        self.translation_status = if self.config.translation.enabled {
+            if !self.config.translation.has_api_key()
+                && !self.config.translation.is_local_provider()
+            {
+                format!(
+                    "已保存并启用：{} / {}；未找到 API Key，请填写 Key 或设置环境变量 {}",
+                    self.config.translation.provider,
+                    self.config.translation.model,
+                    self.config.translation.api_key_env
+                )
+            } else {
+                let encrypted_note = if self.config.translation.api_key.is_empty() {
+                    String::new()
+                } else {
+                    "，Key 已加密保存".to_owned()
+                };
+                format!(
+                    "已保存并启用：{} / {}{encrypted_note}",
+                    self.config.translation.provider, self.config.translation.model
+                )
+            }
+        } else {
+            "已保存；AI 翻译未启用".to_owned()
+        };
+        self.last_status = "翻译设置已保存".to_owned();
+        self.refresh_row_statuses();
+        log::info!("saved translation settings: {:?}", self.config.translation);
+        Ok(())
+    }
+
+    fn refresh_row_statuses(&mut self) {
+        let enabled = self.config.translation.enabled;
+        for row in &mut self.rows {
+            if row.metadata.is_some()
+                && matches!(row.status, RowStatus::Ready | RowStatus::NeedsConfirmation)
+            {
+                row.update_manual_selection(enabled);
+            }
+        }
+    }
 }
 
 impl eframe::App for AppState {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
-        if self.is_busy() || self.tool_discovery.is_some() {
+        if self.is_busy()
+            || self.tool_discovery.is_some()
+            || self.translation_probe.is_some()
+            || self.metadata_lookup.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -932,10 +1826,19 @@ impl eframe::App for AppState {
             self.draw_files(ui);
         });
         self.draw_tool_settings(&ctx);
+        self.draw_translation_settings(&ctx);
+        self.draw_notes_editor(&ctx);
     }
 }
 
-fn draw_track_combo(ui: &mut egui::Ui, index: usize, kind: &str, row: &mut FileRow, chinese: bool) {
+fn draw_track_combo(
+    ui: &mut egui::Ui,
+    index: usize,
+    kind: &str,
+    row: &mut FileRow,
+    chinese: bool,
+    translation_enabled: bool,
+) {
     let selected = if chinese {
         &mut row.chinese_id
     } else {
@@ -943,6 +1846,7 @@ fn draw_track_combo(ui: &mut egui::Ui, index: usize, kind: &str, row: &mut FileR
     };
     let previous = *selected;
     let enabled = !matches!(&row.status, RowStatus::Processing);
+    let auto_label = "自动翻译（AI）";
     let label = selected
         .and_then(|id| {
             row.track_options
@@ -950,20 +1854,32 @@ fn draw_track_combo(ui: &mut egui::Ui, index: usize, kind: &str, row: &mut FileR
                 .find(|track| track.id == id)
                 .map(|track| track.label.as_str())
         })
-        .unwrap_or("请选择");
+        .unwrap_or(if chinese && translation_enabled {
+            auto_label
+        } else {
+            "请选择"
+        });
     let _ = ui.add_enabled_ui(enabled, |ui| {
         egui::ComboBox::from_id_salt((kind, index))
             .selected_text(label)
             .width(220.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(selected, None, "请选择");
+                ui.selectable_value(
+                    selected,
+                    None,
+                    if chinese && translation_enabled {
+                        auto_label
+                    } else {
+                        "请选择"
+                    },
+                );
                 for track in &row.track_options {
                     ui.selectable_value(selected, Some(track.id), &track.label);
                 }
             });
     });
     if enabled && *selected != previous {
-        row.update_manual_selection();
+        row.update_manual_selection(translation_enabled);
     }
 }
 
@@ -1089,6 +2005,23 @@ mod tests {
     }
 
     #[test]
+    fn adding_mkv_loads_sidecar_film_notes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let movie = directory.path().join("Movie.mkv");
+        fs::write(&movie, b"fixture").expect("mkv fixture");
+        fs::write(
+            directory.path().join("Movie.notes.txt"),
+            "科幻动作片。Neo 译「尼奥」。",
+        )
+        .expect("notes fixture");
+        let mut state = state_in(directory.path());
+
+        state.add_paths(std::slice::from_ref(&movie));
+
+        assert_eq!(state.rows[0].notes, "科幻动作片。Neo 译「尼奥」。");
+    }
+
+    #[test]
     fn adding_same_file_twice_does_not_duplicate_row() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let movie = directory.path().join("Movie.mkv");
@@ -1108,6 +2041,7 @@ mod tests {
         let previous = crate::settings::AppConfig {
             version: 1,
             mkvtoolnix_dir: Some(directory.path().join("previous-tools")),
+            ..crate::settings::AppConfig::default()
         };
         crate::settings::save_to(&config_path, &previous).expect("previous config");
         let mut state = AppState::new_for_test(config_path.clone(), previous.clone(), None);
@@ -1178,6 +2112,8 @@ mod tests {
                 output: directory.path().join("Finished.chs.srt"),
                 chinese_cues: 2,
                 english_cues: 2,
+                translated_cues: 0,
+                warnings: Vec::new(),
             },
         });
 

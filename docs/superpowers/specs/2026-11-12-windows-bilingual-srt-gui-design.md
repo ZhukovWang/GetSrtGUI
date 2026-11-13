@@ -22,7 +22,9 @@ SRT。用户不再需要打开 MKVToolNix 手工查找轨道名，也不需要�
 - 不把双语字幕重新封装回 MKV。
 - 首版不支持 PGS、VobSub 等图形字幕的 OCR。
 - 不依赖 WSL、Git Bash、Python、mediainfo、jq 或 GNU parallel。
-- 不做账号、联网、遥测或自动下载。
+- 不做账号、遥测或自动下载。
+- 默认不联网；2026-11-13 起新增可选的 AI 字幕翻译，只有用户主动启用并配置
+  LLM API 后才会发送字幕文本，详见 `2026-11-13-ai-subtitle-translation-design.md`。
 - 不向 `%APPDATA%`、用户目录或注册表写入配置。
 
 ## 当前状态

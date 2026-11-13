@@ -1,16 +1,23 @@
-use anyhow::{Context, Result};
+use crate::secrets;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const CONFIG_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub version: u32,
     pub mkvtoolnix_dir: Option<PathBuf>,
+    pub translation: TranslationConfig,
+    pub metadata: MetadataConfig,
+    /// Decryption warnings from the last load. Not persisted.
+    #[serde(skip)]
+    pub secret_warnings: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -18,7 +25,298 @@ impl Default for AppConfig {
         Self {
             version: CONFIG_VERSION,
             mkvtoolnix_dir: None,
+            translation: TranslationConfig::default(),
+            metadata: MetadataConfig::default(),
+            secret_warnings: Vec::new(),
         }
+    }
+}
+
+/// Optional metadata lookup used by the "影片说明" editor. TMDB has a free
+/// official API and returns Chinese overviews, genres and credits.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetadataConfig {
+    pub tmdb_api_key: String,
+    pub tmdb_api_key_env: String,
+}
+
+impl Default for MetadataConfig {
+    fn default() -> Self {
+        Self {
+            tmdb_api_key: String::new(),
+            tmdb_api_key_env: "TMDB_API_KEY".to_owned(),
+        }
+    }
+}
+
+impl MetadataConfig {
+    pub fn api_key_value(&self) -> Option<String> {
+        if !self.tmdb_api_key_env.trim().is_empty()
+            && let Ok(value) = std::env::var(self.tmdb_api_key_env.trim())
+            && !value.trim().is_empty()
+        {
+            return Some(value.trim().to_owned());
+        }
+        let stored = self.tmdb_api_key.trim();
+        (!stored.is_empty()).then(|| stored.to_owned())
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.api_key_value().is_some()
+    }
+}
+
+impl fmt::Debug for MetadataConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MetadataConfig")
+            .field(
+                "tmdb_api_key",
+                &if self.tmdb_api_key.is_empty() {
+                    ""
+                } else {
+                    "***"
+                },
+            )
+            .field("tmdb_api_key_env", &self.tmdb_api_key_env)
+            .finish()
+    }
+}
+
+/// How the translated Chinese text is combined with the English source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    /// One SRT cue with Chinese lines followed by the English lines.
+    #[default]
+    BilingualSameCue,
+    /// Chinese and English remain separate cues with the same timeline.
+    BilingualSeparate,
+    /// Only the Chinese translation is written.
+    ChineseOnly,
+}
+
+impl OutputMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BilingualSameCue => "中英同条（中文在上）",
+            Self::BilingualSeparate => "中英分条",
+            Self::ChineseOnly => "仅中文",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslationConfig {
+    /// Enables the AI translation path when a file has no usable Chinese track.
+    pub enabled: bool,
+    /// Provider preset name. It only fills defaults; the fields below are authoritative.
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    /// Optional key stored in the portable config. Prefer `api_key_env` when possible.
+    pub api_key: String,
+    pub api_key_env: String,
+    pub target_language: String,
+    /// Maximum number of cues in one model request.
+    pub batch_cues: usize,
+    /// Number of previous translated cue pairs supplied as rolling context.
+    pub context_cues: usize,
+    pub max_retries: u32,
+    pub timeout_seconds: u64,
+    pub max_output_tokens: u32,
+    pub temperature: f32,
+    /// Second pass that improves naturalness without changing meaning.
+    pub polish: bool,
+    /// Compare source and translation, then repair concrete review issues.
+    pub review: bool,
+    /// Extract a film synopsis and recurring names/terms before translating.
+    pub auto_glossary: bool,
+    pub glossary_path: Option<PathBuf>,
+    pub output_mode: OutputMode,
+    /// Re-translate even when the MKV already contains a Chinese text track.
+    pub always_translate: bool,
+}
+
+impl Default for TranslationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "deepseek".to_owned(),
+            base_url: "https://api.deepseek.com/v1".to_owned(),
+            model: "deepseek-chat".to_owned(),
+            api_key: String::new(),
+            api_key_env: "DEEPSEEK_API_KEY".to_owned(),
+            target_language: "简体中文".to_owned(),
+            batch_cues: 30,
+            context_cues: 4,
+            max_retries: 3,
+            timeout_seconds: 120,
+            max_output_tokens: 8_192,
+            temperature: 0.3,
+            polish: true,
+            review: true,
+            auto_glossary: true,
+            glossary_path: None,
+            output_mode: OutputMode::BilingualSameCue,
+            always_translate: false,
+        }
+    }
+}
+
+impl TranslationConfig {
+    /// Fill connection fields from a named preset. Existing user values are
+    /// replaced because choosing a preset is an explicit action.
+    pub fn apply_provider_preset(&mut self, provider: &str) {
+        self.provider = provider.to_owned();
+        match provider {
+            "deepseek" => {
+                self.base_url = "https://api.deepseek.com/v1".to_owned();
+                self.model = "deepseek-chat".to_owned();
+                self.api_key_env = "DEEPSEEK_API_KEY".to_owned();
+            }
+            "openai" => {
+                self.base_url = "https://api.openai.com/v1".to_owned();
+                self.model = "gpt-4.1-mini".to_owned();
+                self.api_key_env = "OPENAI_API_KEY".to_owned();
+            }
+            "ollama" => {
+                self.base_url = "http://localhost:11434/v1".to_owned();
+                self.model = "qwen2.5:14b".to_owned();
+                self.api_key_env = String::new();
+                self.api_key.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolve the key from the environment first, then from the portable
+    /// config. Environment variables avoid writing secrets to disk.
+    pub fn api_key_value(&self) -> Option<String> {
+        if !self.api_key_env.trim().is_empty()
+            && let Ok(value) = std::env::var(self.api_key_env.trim())
+            && !value.trim().is_empty()
+        {
+            return Some(value.trim().to_owned());
+        }
+        let stored = self.api_key.trim();
+        (!stored.is_empty()).then(|| stored.to_owned())
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.api_key_value().is_some()
+    }
+
+    pub fn is_local_provider(&self) -> bool {
+        matches!(self.provider.as_str(), "ollama" | "vllm")
+            || self.base_url.contains("localhost")
+            || self.base_url.contains("127.0.0.1")
+    }
+
+    /// Validate every setting that would make a translation run fail before
+    /// any subtitle work starts.
+    pub fn validate_for_run(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.validate_connection_fields()?;
+        if !self.has_api_key() && !self.is_local_provider() {
+            bail!(
+                "未找到 API Key：请填写 Key，或设置环境变量 {}",
+                if self.api_key_env.trim().is_empty() {
+                    "（当前未指定环境变量）"
+                } else {
+                    self.api_key_env.trim()
+                }
+            );
+        }
+        if let Some(path) = &self.glossary_path
+            && !path.as_os_str().is_empty()
+            && !path.is_file()
+        {
+            bail!("术语表文件不存在：{}", path.display());
+        }
+        Ok(())
+    }
+
+    pub fn validate_connection_fields(&self) -> Result<()> {
+        let base_url = self.base_url.trim();
+        if base_url.is_empty() {
+            bail!("请填写 API Base URL");
+        }
+        if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+            bail!("Base URL 必须以 http:// 或 https:// 开头");
+        }
+        if self.model.trim().is_empty() {
+            bail!("请填写模型名称");
+        }
+        if self.batch_cues == 0 {
+            bail!("每批字幕条数必须大于 0");
+        }
+        if self.batch_cues > 200 {
+            bail!("每批字幕条数不能超过 200");
+        }
+        if self.context_cues > 20 {
+            bail!("上下文条数不能超过 20");
+        }
+        if self.max_retries > 10 {
+            bail!("重试次数不能超过 10");
+        }
+        if self.timeout_seconds == 0 || self.timeout_seconds > 600 {
+            bail!("请求超时必须在 1–600 秒之间");
+        }
+        if self.max_output_tokens == 0 {
+            bail!("最大输出 token 必须大于 0");
+        }
+        if self.max_output_tokens > 32_768 {
+            bail!("最大输出 token 不能超过 32768");
+        }
+        if !(0.0..=2.0).contains(&self.temperature) {
+            bail!("temperature 必须在 0–2 之间");
+        }
+        if !self.api_key_env.trim().is_empty() {
+            let name = self.api_key_env.trim();
+            let mut characters = name.chars();
+            let valid_first = characters
+                .next()
+                .is_some_and(|character| character.is_ascii_alphabetic() || character == '_');
+            if !valid_first
+                || !characters
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            {
+                bail!("环境变量名只能包含字母、数字和下划线，且不能以数字开头");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for TranslationConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TranslationConfig")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "***" })
+            .field("api_key_env", &self.api_key_env)
+            .field("target_language", &self.target_language)
+            .field("batch_cues", &self.batch_cues)
+            .field("context_cues", &self.context_cues)
+            .field("max_retries", &self.max_retries)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("temperature", &self.temperature)
+            .field("polish", &self.polish)
+            .field("review", &self.review)
+            .field("auto_glossary", &self.auto_glossary)
+            .field("glossary_path", &self.glossary_path)
+            .field("output_mode", &self.output_mode)
+            .field("always_translate", &self.always_translate)
+            .finish()
     }
 }
 
@@ -41,7 +339,11 @@ pub fn load_from(path: &Path) -> AppConfig {
         }
     };
     match serde_json::from_slice::<AppConfig>(&bytes) {
-        Ok(config) if config.version == CONFIG_VERSION => {
+        Ok(mut config) if config.version == CONFIG_VERSION => {
+            config.secret_warnings = decrypt_secret_fields(&mut config);
+            for warning in &config.secret_warnings {
+                log::warn!("{warning}");
+            }
             log::info!("loaded config {}", path.display());
             config
         }
@@ -72,7 +374,10 @@ pub fn save_to(path: &Path, config: &AppConfig) -> Result<()> {
         .and_then(|name| name.to_str())
         .context("config file name is not valid UTF-8")?;
     let temporary = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(config).context("serialize config")?;
+    let mut stored = config.clone();
+    stored.secret_warnings.clear();
+    encrypt_secret_fields(&mut stored)?;
+    let bytes = serde_json::to_vec_pretty(&stored).context("serialize config")?;
 
     let result = (|| {
         let mut file = fs::File::create(&temporary)
@@ -96,6 +401,54 @@ pub fn save_to(path: &Path, config: &AppConfig) -> Result<()> {
     result
 }
 
+fn decrypt_secret_fields(config: &mut AppConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    decrypt_secret_field(
+        &mut config.translation.api_key,
+        "翻译 API Key",
+        &mut warnings,
+    );
+    decrypt_secret_field(
+        &mut config.metadata.tmdb_api_key,
+        "TMDB API Key",
+        &mut warnings,
+    );
+    warnings
+}
+
+fn decrypt_secret_field(value: &mut String, label: &str, warnings: &mut Vec<String>) {
+    if value.is_empty() {
+        return;
+    }
+    let was_encrypted = secrets::is_encrypted(value);
+    match secrets::decrypt(value) {
+        Ok(plaintext) => {
+            if !was_encrypted {
+                warnings.push(format!("{label} 当前以明文保存；下次保存设置时会自动加密"));
+            }
+            *value = plaintext;
+        }
+        Err(error) => {
+            *value = String::new();
+            warnings.push(format!("{label} 无法解密（{error}），请重新填写"));
+        }
+    }
+}
+
+fn encrypt_secret_fields(config: &mut AppConfig) -> Result<()> {
+    encrypt_secret_field(&mut config.translation.api_key, "翻译 API Key")?;
+    encrypt_secret_field(&mut config.metadata.tmdb_api_key, "TMDB API Key")?;
+    Ok(())
+}
+
+fn encrypt_secret_field(value: &mut String, label: &str) -> Result<()> {
+    if value.is_empty() || secrets::is_encrypted(value) {
+        return Ok(());
+    }
+    *value = secrets::encrypt(value).with_context(|| format!("加密{label}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +468,9 @@ mod tests {
             config.mkvtoolnix_dir.as_deref(),
             Some(std::path::Path::new("C:/Tools/MKV"))
         );
+        // Older configs do not contain the translation or metadata sections.
+        assert_eq!(config.translation, TranslationConfig::default());
+        assert_eq!(config.metadata, MetadataConfig::default());
     }
 
     #[test]
@@ -122,8 +478,18 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("config.json");
         let config = AppConfig {
-            version: 1,
             mkvtoolnix_dir: Some(std::path::PathBuf::from(r"C:\Tools\MKV")),
+            translation: TranslationConfig {
+                enabled: true,
+                model: "deepseek-chat".to_owned(),
+                review: true,
+                ..TranslationConfig::default()
+            },
+            metadata: MetadataConfig {
+                tmdb_api_key: "tmdb-key".to_owned(),
+                ..MetadataConfig::default()
+            },
+            ..AppConfig::default()
         };
 
         save_to(&path, &config).expect("save config");
@@ -135,13 +501,10 @@ mod tests {
     fn overwrites_existing_config_without_leaving_temporary_files() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("config.json");
-        let first = AppConfig {
-            version: 1,
-            mkvtoolnix_dir: Some(std::path::PathBuf::from(r"C:\Tools\One")),
-        };
+        let first = AppConfig::default();
         let second = AppConfig {
-            version: 1,
             mkvtoolnix_dir: Some(std::path::PathBuf::from(r"C:\Tools\Two")),
+            ..AppConfig::default()
         };
 
         save_to(&path, &first).expect("save first config");
@@ -175,5 +538,144 @@ mod tests {
         let error = save_to(&target, &AppConfig::default()).expect_err("save must fail");
 
         assert!(error.to_string().contains("config.json"));
+    }
+
+    #[test]
+    fn translation_debug_redacts_api_key() {
+        let config = TranslationConfig {
+            api_key: "secret-value".to_owned(),
+            ..TranslationConfig::default()
+        };
+
+        let debug = format!("{config:?}");
+
+        assert!(debug.contains("***"));
+        assert!(!debug.contains("secret-value"));
+    }
+
+    #[test]
+    fn keys_are_encrypted_on_disk_and_decrypted_in_memory() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.json");
+        let mut config = AppConfig::default();
+        config.translation.api_key = "sk-secret".to_owned();
+        config.metadata.tmdb_api_key = "tmdb-secret".to_owned();
+
+        save_to(&path, &config).expect("save config");
+
+        let raw = fs::read_to_string(&path).expect("read raw config");
+        assert!(!raw.contains("sk-secret"));
+        assert!(!raw.contains("tmdb-secret"));
+        assert!(!raw.contains("secret_warnings"));
+        assert!(
+            raw.contains(secrets::DPAPI_PREFIX) || raw.contains(secrets::DEV_PREFIX),
+            "raw config should contain an encrypted payload"
+        );
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.translation.api_key, "sk-secret");
+        assert_eq!(loaded.metadata.tmdb_api_key, "tmdb-secret");
+        assert!(loaded.secret_warnings.is_empty());
+    }
+
+    #[test]
+    fn legacy_plaintext_keys_load_with_warning_and_migrate_on_save() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"translation":{"api_key":"sk-legacy"},"metadata":{"tmdb_api_key":"tmdb-legacy"}}"#,
+        )
+        .expect("legacy config");
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.translation.api_key, "sk-legacy");
+        assert_eq!(loaded.metadata.tmdb_api_key, "tmdb-legacy");
+        assert_eq!(loaded.secret_warnings.len(), 2);
+
+        save_to(&path, &loaded).expect("migrate config");
+        let raw = fs::read_to_string(&path).expect("read migrated config");
+        assert!(!raw.contains("sk-legacy"));
+        assert!(!raw.contains("tmdb-legacy"));
+
+        let migrated = load_from(&path);
+        assert_eq!(migrated.translation.api_key, "sk-legacy");
+        assert_eq!(migrated.metadata.tmdb_api_key, "tmdb-legacy");
+        assert!(migrated.secret_warnings.is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unreadable_dpapi_key_is_cleared_with_warning() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"translation":{"api_key":"dpapi:v1:00"}}"#,
+        )
+        .expect("unreadable config");
+
+        let loaded = load_from(&path);
+
+        assert!(loaded.translation.api_key.is_empty());
+        assert!(
+            loaded
+                .secret_warnings
+                .iter()
+                .any(|warning| warning.contains("无法解密"))
+        );
+    }
+
+    #[test]
+    fn metadata_debug_redacts_api_key_and_resolves_env_name() {
+        let config = MetadataConfig {
+            tmdb_api_key: "tmdb-secret".to_owned(),
+            tmdb_api_key_env: "TMDB_API_KEY".to_owned(),
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("***"));
+        assert!(!debug.contains("tmdb-secret"));
+
+        let config = MetadataConfig {
+            tmdb_api_key: String::new(),
+            tmdb_api_key_env: String::new(),
+        };
+        assert!(!config.has_api_key());
+    }
+
+    #[test]
+    fn validates_connection_fields() {
+        let config = TranslationConfig {
+            base_url: "ftp://example.com".to_owned(),
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            api_key_env: "9INVALID".to_owned(),
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            api_key_env: "DEEPSEEK_API_KEY".to_owned(),
+            batch_cues: 0,
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+    }
+
+    #[test]
+    fn presets_replace_connection_fields() {
+        let mut config = TranslationConfig::default();
+
+        config.apply_provider_preset("ollama");
+
+        assert_eq!(config.provider, "ollama");
+        assert_eq!(config.base_url, "http://localhost:11434/v1");
+        assert!(config.api_key_env.is_empty());
+        assert!(config.is_local_provider());
     }
 }

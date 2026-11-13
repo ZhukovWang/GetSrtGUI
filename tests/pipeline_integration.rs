@@ -52,9 +52,12 @@ fn creates_separate_chinese_and_english_cues_from_real_mkv() {
     let report = process_file(
         &tools,
         &mkv,
-        suggestion.chinese.expect("Chinese track"),
+        suggestion.chinese,
         suggestion.english.expect("English track"),
         None,
+        "",
+        None,
+        &mut |_| {},
     )
     .expect("process fixture");
 
@@ -89,9 +92,12 @@ fn refuses_to_overwrite_existing_bilingual_srt() {
     let error = process_file(
         &tools,
         &mkv,
-        suggestion.chinese.expect("Chinese track"),
+        suggestion.chinese,
         suggestion.english.expect("English track"),
         None,
+        "",
+        None,
+        &mut |_| {},
     )
     .expect_err("must not overwrite");
 
@@ -100,4 +106,83 @@ fn refuses_to_overwrite_existing_bilingual_srt() {
         fs::read_to_string(&target).expect("read existing output"),
         "existing output"
     );
+}
+
+#[test]
+fn translates_english_only_mkv_into_same_cue_bilingual_srt() {
+    let Some(tools) = installed_tools() else {
+        eprintln!("SKIP: MKVToolNix is not installed");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let english = directory.path().join("English.srt");
+    fs::write(
+        &english,
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nGoodbye\n",
+    )
+    .expect("English subtitle fixture");
+    let mkv = directory.path().join("English only.mkv");
+    let status = Command::new(&tools.mkvmerge)
+        .args(["-o"])
+        .arg(&mkv)
+        .args(["--language", "0:en", "--track-name", "0:English"])
+        .arg(&english)
+        .status()
+        .expect("run mkvmerge");
+    assert!(status.success(), "mkvmerge fixture creation failed");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake model");
+    let address = listener.local_addr().expect("fake model address");
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().expect("accept model request");
+        let mut buffer = [0u8; 16384];
+        let read = stream.read(&mut buffer).expect("read model request");
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        assert!(request.contains("User-provided film notes"));
+        assert!(request.contains("科幻动作片"));
+        let body = r#"{"choices":[{"message":{"content":"{\"translations\":[\"你好\",\"再见\"]}"},"finish_reason":"stop"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write model response");
+    });
+
+    let metadata = scan_file(&tools, &mkv, None).expect("scan fixture");
+    let suggestion = suggest_tracks(&metadata);
+    let config = get_srt_gui::settings::TranslationConfig {
+        enabled: true,
+        base_url: format!("http://{address}/v1"),
+        api_key: "test-key".to_owned(),
+        api_key_env: String::new(),
+        auto_glossary: false,
+        polish: false,
+        review: false,
+        output_mode: get_srt_gui::settings::OutputMode::BilingualSameCue,
+        ..get_srt_gui::settings::TranslationConfig::default()
+    };
+    let report = process_file(
+        &tools,
+        &mkv,
+        None,
+        suggestion.english.expect("English track"),
+        Some(&config),
+        "科幻动作片；主角 Neo 译「尼奥」。",
+        None,
+        &mut |_| {},
+    )
+    .expect("translate fixture");
+    server.join().expect("fake model thread");
+
+    assert_eq!(report.translated_cues, 2);
+    let output = fs::read_to_string(&report.output).expect("read translated output");
+    let cues = get_srt_gui::subtitle::srt::parse(&output).expect("parse translated output");
+    let texts = cues
+        .iter()
+        .map(|cue| cue.lines.join("|"))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["你好|Hello", "再见|Goodbye"]);
 }
