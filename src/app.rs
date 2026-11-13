@@ -503,7 +503,7 @@ impl AppState {
     }
 
     pub fn clear_files(&mut self) {
-        if self.running {
+        if self.is_busy() {
             return;
         }
         self.rows.clear();
@@ -669,6 +669,10 @@ impl AppState {
 
     pub fn start_jobs(&mut self) {
         if self.running {
+            return;
+        }
+        if self.is_busy() {
+            self.last_status = "正在扫描字幕轨道，请稍候".to_owned();
             return;
         }
         let Some(tools) = self.tools.clone() else {

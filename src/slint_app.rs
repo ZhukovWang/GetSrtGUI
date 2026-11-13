@@ -60,6 +60,9 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         ui.on_add_files(move || {
+            if ctx.state.borrow().is_busy() {
+                return;
+            }
             let Some(files) = rfd::FileDialog::new()
                 .add_filter("MKV 视频", &["mkv"])
                 .pick_files()
@@ -75,6 +78,9 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         ui.on_choose_folder(move || {
+            if ctx.state.borrow().is_busy() {
+                return;
+            }
             let Some(folder) = rfd::FileDialog::new().pick_folder() else {
                 return;
             };
@@ -193,6 +199,10 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
                 .map(|paths| paths.map(PathBuf::from).collect::<Vec<_>>())
                 .unwrap_or_default();
             if !paths.is_empty() {
+                if ctx.state.borrow().is_busy() {
+                    log::warn!("ignoring dropped files while a batch or scan is running");
+                    return;
+                }
                 ctx.state.borrow_mut().add_paths(&paths);
                 refresh_weak(&weak, &ctx);
             }
