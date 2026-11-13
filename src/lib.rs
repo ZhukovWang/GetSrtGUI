@@ -12,3 +12,4 @@ pub mod settings;
 pub mod subtitle;
 pub mod tools;
 pub mod translate;
+pub mod ui;
