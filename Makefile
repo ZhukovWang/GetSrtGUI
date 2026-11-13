@@ -1,4 +1,4 @@
-# One-command helpers for the Windows build.
+# One-command helpers for the desktop build.
 # Requires GNU make (make on MSYS2/Git Bash, or mingw32-make on Windows).
 
 CARGO ?= cargo

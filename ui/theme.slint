@@ -7,7 +7,6 @@ export global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
     out property <brush> bg: Palette.background;
-    out property <brush> dialog: dark ? #2b2b2b : #fbfbfb;
     out property <brush> surface: Palette.control-background;
     out property <brush> surface-muted: Palette.alternate-background;
     out property <brush> surface-sunken: Palette.alternate-background.transparentize(0.35);
@@ -28,16 +27,9 @@ export global Theme {
     out property <color> danger: dark ? #ff99a4 : #c42b1c;
     out property <color> info: dark ? #60cdff : #005fb8;
 
-    out property <color> success-soft: success.transparentize(0.86);
-    out property <color> warning-soft: warning.transparentize(0.86);
-    out property <color> danger-soft: danger.transparentize(0.86);
-    out property <color> info-soft: info.transparentize(0.86);
+    out property <length> radius: 4px;
 
-    out property <length> radius-lg: 8px;
-    out property <length> radius-md: 6px;
-    out property <length> radius-sm: 4px;
-
-    // 状态胶囊：0=正常/完成，1=需要确认，2=处理中，3=中性/跳过，4=失败
+    // 0=正常/完成，1=需要确认，2=处理中，3=中性/跳过，4=失败
     public pure function status-tone(kind: int) -> brush {
         if (kind == 0) { return success; }
         if (kind == 1) { return warning; }
@@ -46,72 +38,29 @@ export global Theme {
         if (kind == 4) { return danger; }
         return text-secondary;
     }
-
-    public pure function status-soft(kind: int) -> brush {
-        if (kind == 0) { return success-soft; }
-        if (kind == 1) { return warning-soft; }
-        if (kind == 2) { return info-soft; }
-        if (kind == 3) { return surface-muted; }
-        if (kind == 4) { return danger-soft; }
-        return surface-muted;
-    }
 }
 
-export component TextButton inherits Rectangle {
-    in property <string> label;
+export component StatusText inherits Text {
+    in property <int> kind: 0;
+
+    color: Theme.status-tone(root.kind);
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component LinkButton inherits Text {
     in property <bool> enabled: true;
     callback clicked();
 
-    height: 22px;
-    width: label-text.preferred-width + 12px;
-    border-radius: Theme.radius-sm;
-    background: ta.has-hover ? Theme.hover : #00000000;
+    color: !root.enabled ? Theme.text-tertiary : link-ta.has-hover ? Theme.accent : Theme.text-secondary;
+    font-size: 12px;
+    vertical-alignment: center;
 
-    label-text := Text {
-        text: root.label;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-size: 12px;
-        font-weight: 400;
-        color: root.enabled ? Theme.text-secondary : Theme.text-tertiary;
-    }
-
-    ta := TouchArea {
+    link-ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { if (root.enabled) { root.clicked(); } }
-    }
-}
-
-export component StatusPill inherits Rectangle {
-    in property <string> label;
-    in property <brush> tone: Theme.text-secondary;
-    in property <brush> tone-bg: Theme.surface-muted;
-
-    width: label-text.preferred-width + 20px;
-    height: 20px;
-    border-radius: 10px;
-    background: root.tone-bg;
-
-    dot := Rectangle {
-        width: 4px;
-        height: 4px;
-        border-radius: 2px;
-        background: root.tone;
-        x: 8px;
-        y: (parent.height - self.height) / 2;
-    }
-
-    label-text := Text {
-        x: 16px;
-        width: parent.width - 22px;
-        height: parent.height;
-        text: root.label;
-        vertical-alignment: center;
-        font-size: 11.5px;
-        font-weight: 400;
-        color: root.tone;
-        overflow: elide;
     }
 }
 

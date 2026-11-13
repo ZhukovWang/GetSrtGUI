@@ -1,15 +1,19 @@
 import {
     Button,
+    CheckBox,
     ComboBox,
     LineEdit,
     ListView,
+    ScrollView,
+    SpinBox,
     Switch,
+    TextEdit,
 } from "std-widgets.slint";
 import {
     Divider,
+    LinkButton,
     SectionLabel,
-    StatusPill,
-    TextButton,
+    StatusText,
     Theme,
 } from "theme.slint";
 
@@ -22,58 +26,19 @@ export struct FileEntry {
     english: [string],
     english-index: int,
     ai: bool,
-    notes: string,
+    has-notes: bool,
+    locked: bool,
     status: string,
     status-kind: int,
 }
 
 global Columns {
-    out property <length> chinese: 176px;
+    out property <length> chinese: 170px;
     out property <length> english: 164px;
     out property <length> ai: 56px;
-    out property <length> notes: 58px;
-    out property <length> status: 150px;
-    out property <length> gap: 10px;
-}
-
-component StatChip inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <brush> tone;
-
-    width: 68px;
-    height: 18px;
-    horizontal-stretch: 0;
-
-    Rectangle {
-        x: 2px;
-        y: (parent.height - self.height) / 2;
-        width: 4px;
-        height: 4px;
-        border-radius: 2px;
-        background: root.tone;
-    }
-
-    Text {
-        x: 11px;
-        width: 38px;
-        height: parent.height;
-        text: root.label;
-        font-size: 11px;
-        color: Theme.text-tertiary;
-        vertical-alignment: center;
-    }
-
-    Text {
-        x: 47px;
-        width: 18px;
-        height: parent.height;
-        text: root.value;
-        font-size: 11px;
-        font-weight: 600;
-        color: Theme.text-secondary;
-        vertical-alignment: center;
-    }
+    out property <length> notes: 46px;
+    out property <length> status: 140px;
+    out property <length> gap: 8px;
 }
 
 component FileRow inherits Rectangle {
@@ -83,7 +48,7 @@ component FileRow inherits Rectangle {
     callback chinese-selected(int, int);
     callback english-selected(int, int);
 
-    height: 46px;
+    height: 42px;
     background: row-ta.has-hover ? Theme.hover : #00000000;
 
     row-ta := TouchArea { }
@@ -95,56 +60,29 @@ component FileRow inherits Rectangle {
         padding-right: 12px;
         spacing: Columns.gap;
 
-        // 文件
-        Rectangle {
+        VerticalLayout {
             horizontal-stretch: 1;
+            spacing: 0px;
+            alignment: center;
 
-            HorizontalLayout {
-                width: 100%;
-                cross-axis-alignment: center;
-                spacing: 8px;
-
-                Rectangle {
-                    width: 24px;
-                    height: 24px;
-                    border-radius: 6px;
-                    background: Theme.accent-soft;
-
-                    Text {
-                        text: "MKV";
-                        width: 100%;
-                        height: 100%;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        font-size: 7px;
-                        font-weight: 700;
-                        color: Theme.text-secondary;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 0px;
-                    alignment: center;
-
-                    Text {
-                        text: root.entry.name;
-                        font-size: 13px;
-                        font-weight: 500;
-                        color: Theme.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.entry.path;
-                        font-size: 11px;
-                        color: Theme.text-tertiary;
-                        overflow: elide;
-                    }
-                }
+            Text {
+                text: root.entry.name;
+                font-size: 12.5px;
+                font-weight: 500;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                text: root.entry.path;
+                font-size: 10.5px;
+                color: Theme.text-tertiary;
+                overflow: elide;
             }
         }
 
         zh-combo := ComboBox {
             width: Columns.chinese;
+            enabled: !root.entry.locked;
             model: root.entry.chinese;
             current-index: root.entry.chinese-index;
             selected(value) => {
@@ -154,6 +92,7 @@ component FileRow inherits Rectangle {
 
         en-combo := ComboBox {
             width: Columns.english;
+            enabled: !root.entry.locked;
             model: root.entry.english;
             current-index: root.entry.english-index;
             selected(value) => {
@@ -167,6 +106,7 @@ component FileRow inherits Rectangle {
             ai-switch := Switch {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
+                enabled: !root.entry.locked;
                 checked: root.entry.ai;
                 toggled => { root.ai-toggled(root.entry.key, ai-switch.checked); }
             }
@@ -174,22 +114,22 @@ component FileRow inherits Rectangle {
 
         Rectangle {
             width: Columns.notes;
-            TextButton {
+            LinkButton {
                 x: 0;
                 y: (parent.height - self.height) / 2;
-                label: root.entry.notes == "" ? "添加" : "编辑";
+                text: root.entry.has-notes ? "编辑" : "添加";
                 clicked => { root.notes-clicked(root.entry.key); }
             }
         }
 
         Rectangle {
             width: Columns.status;
-            StatusPill {
-                width: parent.width - 1px;
-                y: (parent.height - self.height) / 2;
-                label: root.entry.status;
-                tone: Theme.status-tone(root.entry.status-kind);
-                tone-bg: Theme.status-soft(root.entry.status-kind);
+
+            StatusText {
+                width: parent.width;
+                height: parent.height;
+                kind: root.entry.status-kind;
+                text: root.entry.status;
             }
         }
     }
@@ -203,64 +143,66 @@ component FileRow inherits Rectangle {
     }
 }
 
-component SegmentOption inherits Rectangle {
-    in property <string> label;
-    in property <bool> selected;
-    callback clicked();
-
-    height: 26px;
-    horizontal-stretch: 1;
-    border-radius: 5px;
-    background: root.selected ? Theme.surface : segment-ta.has-hover ? Theme.hover : #00000000;
-    border-width: root.selected ? 1px : 0px;
-    border-color: Theme.border;
-
-    Text {
-        text: root.label;
-        width: 100%;
-        height: 100%;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-size: 12px;
-        font-weight: root.selected ? 600 : 400;
-        color: root.selected ? Theme.text : Theme.text-secondary;
-    }
-
-    segment-ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
 export component MainWindow inherits Window {
     title: "双语字幕导出";
+    icon: @image-url("../assets/get-srt-gui-64.png");
     width: 1120px;
     height: 680px;
     background: Theme.bg;
     default-font-family: root.ui-font-family;
 
-    in property <string> ui-font-family: "Segoe UI";
+    in property <string> ui-font-family: "Microsoft YaHei UI";
     in-out property <[FileEntry]> files;
     in property <bool> busy: false;
+    in property <bool> running: false;
     in property <bool> tools-ready: true;
     in property <bool> translation-enabled: true;
-    in property <bool> all-ai: false;
+    in-out property <bool> all-ai: false;
     in property <string> status-text: "";
+    in property <string> failure-text: "";
     in property <float> progress: 0;
     in property <string> progress-label: "";
     in property <int> ready-count: 0;
     in property <int> warn-count: 0;
     in property <int> done-count: 0;
-    in-out property <bool> show-translation-settings: false;
 
-    in-out property <bool> settings-enabled: true;
-    in-out property <string> settings-provider: "DeepSeek";
-    in-out property <string> settings-model: "deepseek-chat";
-    in-out property <string> settings-key: "sk-••••••••••••••••";
+    // ── 设置弹窗状态 ──────────────────────────────────────
+    in-out property <bool> show-tool-settings: false;
+    in-out property <string> tool-dir: "";
+    in property <string> tool-status: "";
+    in property <string> tool-config-path: "";
+
+    in-out property <bool> show-translation-settings: false;
+    in-out property <bool> settings-enabled: false;
     in-out property <int> settings-provider-index: 0;
+    in-out property <string> settings-base-url: "";
+    in-out property <string> settings-model: "";
+    in-out property <string> settings-key: "";
+    in-out property <string> settings-key-env: "";
+    in-out property <string> settings-target-language: "简体中文";
     in-out property <int> settings-output-mode: 0;
-    in-out property <bool> settings-summary: true;
-    in-out property <bool> settings-polish: false;
+    in-out property <string> settings-tmdb-key: "";
+    in-out property <string> settings-tmdb-key-env: "TMDB_API_KEY";
+    in-out property <int> settings-batch: 30;
+    in-out property <int> settings-context: 4;
+    in-out property <int> settings-timeout: 120;
+    in-out property <int> settings-retries: 3;
+    in-out property <int> settings-max-tokens: 8192;
+    in-out property <string> settings-temperature: "0.3";
+    in-out property <bool> settings-glossary: true;
+    in-out property <bool> settings-polish: true;
+    in-out property <bool> settings-review: true;
+    in-out property <string> settings-glossary-path: "";
+    in property <string> translation-status: "";
+    in property <bool> probing: false;
+
+    in-out property <bool> show-notes: false;
+    in property <string> notes-source: "";
+    in-out property <string> notes-text: "";
+    in-out property <string> notes-query: "";
+    in property <string> notes-status: "";
+    in property <string> notes-result: "";
+    in property <bool> notes-lookup-running: false;
 
     callback add-files();
     callback choose-folder();
@@ -269,100 +211,78 @@ export component MainWindow inherits Window {
     callback cancel-jobs();
     callback open-log();
     callback open-tool-settings();
+    callback open-translation-settings();
     callback toggle-all-ai(bool);
     callback ai-toggled(int, bool);
     callback notes-clicked(int);
     callback chinese-selected(int, int);
     callback english-selected(int, int);
-    callback save-translation-settings();
+    callback drop-files(DropEvent);
+
+    callback tool-browse();
+    callback tool-detect();
+    callback tool-save();
+    callback close-tool-settings();
+
+    callback provider-changed(int);
+    callback output-mode-changed(int);
+    callback glossary-browse();
+    callback detect-translation();
+    callback save-translation();
     callback close-translation-settings();
+
+    callback notes-lookup();
+    callback notes-fill();
+    callback notes-save();
+    callback notes-clear();
+    callback close-notes();
 
     VerticalLayout {
         spacing: 0px;
 
         // ── 顶栏 ──────────────────────────────────────────────
         Rectangle {
-            height: 52px;
+            height: 46px;
             background: Theme.bg;
 
             HorizontalLayout {
                 width: 100%;
                 cross-axis-alignment: center;
-                padding-left: 14px;
+                padding-left: 12px;
                 padding-right: 10px;
                 spacing: 8px;
 
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 8px;
-                    background: Theme.accent;
-
-                    Text {
-                        text: "字";
-                        width: 100%;
-                        height: 100%;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: Theme.accent-foreground;
-                    }
+                Text {
+                    text: "双语字幕导出";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
                 }
 
-                VerticalLayout {
-                    spacing: 0px;
-                    alignment: center;
+                Text {
+                    text: "·";
+                    font-size: 12px;
+                    color: Theme.text-tertiary;
+                }
 
-                    Text {
-                        text: "双语字幕导出";
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: Theme.text;
-                    }
-                    Text {
-                        text: "MKV 字幕提取 · AI 翻译 · 双语 SRT";
-                        font-size: 10px;
-                        color: Theme.text-tertiary;
-                    }
+                Text {
+                    text: root.tools-ready ? "MKVToolNix 已就绪" : "缺少 MKVToolNix";
+                    font-size: 11px;
+                    color: root.tools-ready ? Theme.success : Theme.warning;
+                    vertical-alignment: center;
                 }
 
                 Rectangle { horizontal-stretch: 1; }
 
-                Rectangle {
-                    height: 22px;
-                    width: 112px;
-                    border-radius: 11px;
-                    background: root.tools-ready ? Theme.success-soft : Theme.warning-soft;
-
-                    Rectangle {
-                        x: 9px;
-                        y: (parent.height - self.height) / 2;
-                        width: 5px;
-                        height: 5px;
-                        border-radius: 3px;
-                        background: root.tools-ready ? Theme.success : Theme.warning;
-                    }
-                    Text {
-                        x: 18px;
-                        text: root.tools-ready ? "MKVToolNix 已就绪" : "缺少 MKVToolNix";
-                        height: parent.height;
-                        vertical-alignment: center;
-                        font-size: 10px;
-                        font-weight: 500;
-                        color: root.tools-ready ? Theme.success : Theme.warning;
-                    }
-                }
-
                 Button {
-                    width: 88px;
+                    width: 84px;
                     text: "工具设置";
                     clicked => { root.open-tool-settings(); }
                 }
                 Button {
-                    width: 88px;
+                    width: 84px;
                     text: "翻译设置";
-                    clicked => { root.show-translation-settings = true; }
+                    clicked => { root.open-translation-settings(); }
                 }
             }
         }
@@ -374,14 +294,63 @@ export component MainWindow inherits Window {
             vertical-stretch: 1;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
+                padding: 10px;
+                spacing: 8px;
 
-                // 文件列表卡片
+                HorizontalLayout {
+                    width: 100%;
+                    cross-axis-alignment: center;
+                    spacing: 8px;
+
+                    Button {
+                        width: 92px;
+                        text: "添加文件";
+                        primary: true;
+                        enabled: !root.busy;
+                        clicked => { root.add-files(); }
+                    }
+                    Button {
+                        width: 96px;
+                        text: "选择文件夹";
+                        enabled: !root.busy;
+                        clicked => { root.choose-folder(); }
+                    }
+                    Button {
+                        width: 64px;
+                        text: "清空";
+                        enabled: !root.busy && root.files.length > 0;
+                        clicked => { root.clear-files(); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Text {
+                        text: "全部 AI";
+                        font-size: 11.5px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                    all-ai-switch := Switch {
+                        checked <=> root.all-ai;
+                        enabled: root.translation-enabled && !root.busy;
+                        toggled => { root.toggle-all-ai(all-ai-switch.checked); }
+                    }
+
+                    Button {
+                        width: root.running ? 72px : 96px;
+                        text: root.running ? "取消" : "开始处理";
+                        primary: !root.running;
+                        enabled: root.running || (!root.busy && root.files.length > 0 && root.tools-ready);
+                        clicked => {
+                            if (root.running) { root.cancel-jobs(); } else { root.start-jobs(); }
+                        }
+                    }
+                }
+
                 Rectangle {
                     vertical-stretch: 1;
                     background: Theme.surface;
-                    border-radius: Theme.radius-lg;
+                    border-radius: Theme.radius;
                     border-width: 1px;
                     border-color: Theme.border;
                     clip: true;
@@ -390,99 +359,49 @@ export component MainWindow inherits Window {
                         spacing: 0px;
 
                         Rectangle {
-                            height: 44px;
-
+                            height: 34px;
                             HorizontalLayout {
                                 width: 100%;
                                 cross-axis-alignment: center;
                                 padding-left: 12px;
-                                padding-right: 10px;
-                                spacing: 6px;
+                                padding-right: 12px;
+                                spacing: 8px;
 
                                 Text {
                                     text: "文件列表";
-                                    font-size: 14px;
+                                    font-size: 12.5px;
                                     font-weight: 600;
                                     color: Theme.text;
                                     vertical-alignment: center;
                                 }
-
-                                Rectangle {
-                                    width: root.files.length > 99 ? 30px : 22px;
-                                    height: 18px;
-                                    border-radius: 9px;
-                                    background: Theme.surface-muted;
-                                    Text {
-                                        text: root.files.length;
-                                        width: 100%;
-                                        height: 100%;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        font-size: 10px;
-                                        font-weight: 600;
-                                        color: Theme.text-secondary;
-                                    }
+                                Text {
+                                    text: root.files.length;
+                                    font-size: 11px;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
                                 }
-
-                                Rectangle {
-                                    width: 1px;
-                                    height: 14px;
-                                    background: Theme.border;
-                                }
-
-                                StatChip {
-                                    label: "可处理";
-                                    value: root.ready-count;
-                                    tone: Theme.success;
-                                }
-                                StatChip {
-                                    label: "需确认";
-                                    value: root.warn-count;
-                                    tone: Theme.warning;
-                                }
-                                StatChip {
-                                    label: "已生成";
-                                    value: root.done-count;
-                                    tone: Theme.text-tertiary;
+                                Text {
+                                    text: "个文件";
+                                    font-size: 11px;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
                                 }
 
                                 Rectangle { horizontal-stretch: 1; }
 
                                 Text {
-                                    text: "全部 AI";
+                                    text: "可处理 " + root.ready-count + " · 需确认 " + root.warn-count + " · 已完成 " + root.done-count;
                                     font-size: 11px;
-                                    color: Theme.text-secondary;
+                                    color: Theme.text-tertiary;
                                     vertical-alignment: center;
-                                }
-                                all-ai-switch := Switch {
-                                    checked: root.all-ai;
-                                    enabled: root.translation-enabled;
-                                    toggled => { root.toggle-all-ai(all-ai-switch.checked); }
-                                }
-
-                                Rectangle { width: 4px; }
-
-                                Button {
-                                    width: 100px;
-                                    text: "选择文件夹";
-                                    enabled: !root.busy;
-                                    clicked => { root.choose-folder(); }
-                                }
-                                Button {
-                                    width: 100px;
-                                    text: "添加文件";
-                                    primary: true;
-                                    enabled: !root.busy;
-                                    clicked => { root.add-files(); }
                                 }
                             }
                         }
 
                         Divider { }
 
-                        // 表头
                         Rectangle {
-                            height: 28px;
+                            height: 26px;
                             background: Theme.surface-muted;
 
                             HorizontalLayout {
@@ -495,7 +414,7 @@ export component MainWindow inherits Window {
                                 Text {
                                     text: "文件";
                                     horizontal-stretch: 1;
-                                    font-size: 11px;
+                                    font-size: 10.5px;
                                     font-weight: 600;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
@@ -503,7 +422,7 @@ export component MainWindow inherits Window {
                                 Text {
                                     width: Columns.chinese;
                                     text: "中文字幕";
-                                    font-size: 11px;
+                                    font-size: 10.5px;
                                     font-weight: 600;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
@@ -511,7 +430,7 @@ export component MainWindow inherits Window {
                                 Text {
                                     width: Columns.english;
                                     text: "英文字幕";
-                                    font-size: 11px;
+                                    font-size: 10.5px;
                                     font-weight: 600;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
@@ -519,15 +438,15 @@ export component MainWindow inherits Window {
                                 Text {
                                     width: Columns.ai;
                                     text: "AI 翻译";
-                                    font-size: 11px;
+                                    font-size: 10.5px;
                                     font-weight: 600;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
                                 }
                                 Text {
                                     width: Columns.notes;
-                                    text: "影片说明";
-                                    font-size: 11px;
+                                    text: "说明";
+                                    font-size: 10.5px;
                                     font-weight: 600;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
@@ -535,7 +454,7 @@ export component MainWindow inherits Window {
                                 Text {
                                     width: Columns.status;
                                     text: "状态";
-                                    font-size: 11px;
+                                    font-size: 10.5px;
                                     font-weight: 600;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
@@ -553,61 +472,17 @@ export component MainWindow inherits Window {
                                 height: 100%;
                                 alignment: center;
                                 cross-axis-alignment: center;
-                                spacing: 6px;
-
-                                Rectangle {
-                                    width: 48px;
-                                    height: 48px;
-                                    border-radius: 12px;
-                                    background: Theme.accent-soft;
-
-                                    Rectangle {
-                                        x: 13px;
-                                        y: 14px;
-                                        width: 22px;
-                                        height: 20px;
-                                        border-radius: 4px;
-                                        border-width: 1.5px;
-                                        border-color: Theme.text-secondary;
-                                        background: #00000000;
-
-                                        Rectangle {
-                                            x: 4px;
-                                            y: 4px;
-                                            width: 12px;
-                                            height: 2px;
-                                            border-radius: 1px;
-                                            background: Theme.text-secondary;
-                                        }
-                                        Rectangle {
-                                            x: 4px;
-                                            y: 8px;
-                                            width: 12px;
-                                            height: 2px;
-                                            border-radius: 1px;
-                                            background: Theme.text-secondary;
-                                        }
-                                        Rectangle {
-                                            x: 4px;
-                                            y: 12px;
-                                            width: 7px;
-                                            height: 2px;
-                                            border-radius: 1px;
-                                            background: Theme.text-secondary;
-                                        }
-                                    }
-                                }
+                                spacing: 4px;
 
                                 Text {
                                     text: "把 MKV 文件或文件夹拖到这里";
-                                    font-size: 14px;
-                                    font-weight: 500;
-                                    color: Theme.text;
+                                    font-size: 13px;
+                                    color: Theme.text-secondary;
                                     horizontal-alignment: center;
                                 }
                                 Text {
-                                    text: "也可以点击右上角「添加文件」开始";
-                                    font-size: 12px;
+                                    text: "也可以点击左上角「添加文件」";
+                                    font-size: 11px;
                                     color: Theme.text-tertiary;
                                     horizontal-alignment: center;
                                 }
@@ -628,46 +503,42 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // 底部状态栏
-                Rectangle {
-                    height: 46px;
-                    background: Theme.surface;
-                    border-radius: Theme.radius-lg;
-                    border-width: 1px;
-                    border-color: Theme.border;
+                Divider { }
 
+                Rectangle {
+                    height: 32px;
                     HorizontalLayout {
                         width: 100%;
                         cross-axis-alignment: center;
-                        padding-left: 12px;
-                        padding-right: 10px;
                         spacing: 10px;
-
-                        Rectangle {
-                            width: 6px;
-                            height: 6px;
-                            border-radius: 3px;
-                            background: root.busy ? Theme.accent : (root.warn-count > 0 ? Theme.warning : Theme.success);
-                        }
 
                         Text {
                             text: root.status-text;
                             horizontal-stretch: 1;
-                            font-size: 12px;
+                            font-size: 11.5px;
                             color: Theme.text-secondary;
                             vertical-alignment: center;
                             overflow: elide;
                         }
 
                         Text {
-                            text: root.progress-label;
+                            text: root.failure-text;
                             font-size: 11px;
+                            color: Theme.danger;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            visible: root.failure-text != "";
+                        }
+
+                        Text {
+                            text: root.progress-label;
+                            font-size: 10.5px;
                             color: Theme.text-tertiary;
                             vertical-alignment: center;
                         }
 
                         Rectangle {
-                            width: 110px;
+                            width: 100px;
                             height: 4px;
                             border-radius: 2px;
                             background: Theme.surface-sunken;
@@ -681,17 +552,7 @@ export component MainWindow inherits Window {
                         }
 
                         Button {
-                            width: root.busy ? 72px : 96px;
-                            text: root.busy ? "取消" : "开始处理";
-                            primary: !root.busy;
-                            enabled: root.busy || (root.files.length > 0 && root.tools-ready);
-                            clicked => {
-                                if (root.busy) { root.cancel-jobs(); } else { root.start-jobs(); }
-                            }
-                        }
-
-                        Button {
-                            width: 88px;
+                            width: 84px;
                             text: "打开日志";
                             clicked => { root.open-log(); }
                         }
@@ -701,84 +562,51 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ── 翻译设置弹窗 ──────────────────────────────────────────
-    if root.show-translation-settings : Rectangle {
+    // ── 工具设置 ──────────────────────────────────────────────
+    if root.show-tool-settings : Rectangle {
         background: #00000055;
 
-        scrim := TouchArea {
-            clicked => {
-                root.show-translation-settings = false;
-                root.close-translation-settings();
-            }
+        TouchArea {
+            clicked => { root.close-tool-settings(); }
         }
 
-        card := Rectangle {
+        tool-card := Rectangle {
             x: (root.width - self.width) / 2;
             y: (root.height - self.height) / 2;
-            width: 548px;
-            height: 466px;
-            background: Theme.dialog;
-            border-radius: 8px;
+            width: 480px;
+            height: 246px;
+            background: Theme.bg;
+            border-radius: Theme.radius;
             border-width: 1px;
             border-color: Theme.border;
-            drop-shadow-blur: 32px;
+            drop-shadow-blur: 24px;
             drop-shadow-color: #00000055;
-            drop-shadow-offset-y: 8px;
+            drop-shadow-offset-y: 6px;
 
-            card-bg := TouchArea { }
+            TouchArea { }
 
             VerticalLayout {
                 spacing: 0px;
 
                 Rectangle {
-                    height: 54px;
+                    height: 44px;
                     HorizontalLayout {
                         width: 100%;
                         cross-axis-alignment: center;
-                        padding-left: 18px;
-                        padding-right: 10px;
-                        spacing: 8px;
+                        padding-left: 14px;
+                        padding-right: 8px;
 
-                        VerticalLayout {
-                            spacing: 1px;
-                            alignment: center;
-                            Text {
-                                text: "翻译设置";
-                                font-size: 15px;
-                                font-weight: 600;
-                                color: Theme.text;
-                            }
-                            Text {
-                                text: "配置 AI 翻译服务与双语输出方式";
-                                font-size: 11px;
-                                color: Theme.text-tertiary;
-                            }
+                        Text {
+                            text: "MKVToolNix 设置";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text;
                         }
-
                         Rectangle { horizontal-stretch: 1; }
-
-                        Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            border-radius: 4px;
-                            background: close-ta.has-hover ? Theme.hover : #00000000;
-
-                            Text {
-                                text: "×";
-                                width: 100%;
-                                height: 100%;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                font-size: 17px;
-                                color: Theme.text-secondary;
-                            }
-                            close-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.show-translation-settings = false;
-                                    root.close-translation-settings();
-                                }
-                            }
+                        LinkButton {
+                            text: "×";
+                            font-size: 16px;
+                            clicked => { root.close-tool-settings(); }
                         }
                     }
                 }
@@ -787,197 +615,336 @@ export component MainWindow inherits Window {
 
                 VerticalLayout {
                     vertical-stretch: 1;
-                    padding: 16px;
-                    spacing: 10px;
+                    padding: 14px;
+                    spacing: 8px;
 
-                    Rectangle {
-                        height: 48px;
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-muted;
-                        border-width: 1px;
-                        border-color: Theme.border;
+                    SectionLabel { text: "安装目录"; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            text <=> root.tool-dir;
+                            placeholder-text: "包含 mkvmerge.exe 和 mkvextract.exe 的目录";
+                        }
+                        Button {
+                            width: 76px;
+                            text: "浏览";
+                            clicked => { root.tool-browse(); }
+                        }
+                    }
+
+                    Text {
+                        text: root.tool-status;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.tool-config-path;
+                        font-size: 10.5px;
+                        color: Theme.text-tertiary;
+                        overflow: elide;
+                    }
+                }
+
+                Divider { }
+
+                Rectangle {
+                    height: 48px;
+                    HorizontalLayout {
+                        width: 100%;
+                        cross-axis-alignment: center;
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Button {
+                            width: 76px;
+                            text: "检测";
+                            clicked => { root.tool-detect(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            width: 76px;
+                            text: "取消";
+                            clicked => { root.close-tool-settings(); }
+                        }
+                        Button {
+                            width: 76px;
+                            text: "保存";
+                            primary: true;
+                            clicked => { root.tool-save(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 翻译设置 ──────────────────────────────────────────────
+    if root.show-translation-settings : Rectangle {
+        background: #00000055;
+
+        TouchArea {
+            clicked => { root.close-translation-settings(); }
+        }
+
+        translation-card := Rectangle {
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            width: 640px;
+            height: 600px;
+            background: Theme.bg;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 6px;
+
+            TouchArea { }
+
+            VerticalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    height: 44px;
+                    HorizontalLayout {
+                        width: 100%;
+                        cross-axis-alignment: center;
+                        padding-left: 14px;
+                        padding-right: 8px;
+
+                        Text {
+                            text: "AI 翻译设置";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        LinkButton {
+                            text: "×";
+                            font-size: 16px;
+                            clicked => { root.close-translation-settings(); }
+                        }
+                    }
+                }
+
+                Divider { }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        min-width: 0px;
 
                         HorizontalLayout {
                             width: 100%;
                             cross-axis-alignment: center;
-                            padding-left: 12px;
-                            padding-right: 12px;
                             spacing: 8px;
-
-                            VerticalLayout {
-                                spacing: 1px;
-                                alignment: center;
-                                Text {
-                                    text: "启用 AI 翻译";
-                                    font-size: 13px;
-                                    font-weight: 600;
-                                    color: Theme.text;
-                                }
-                                Text {
-                                    text: "没有中文字幕时，用所选模型把英文翻译为简体中文";
-                                    font-size: 11px;
-                                    color: Theme.text-secondary;
-                                }
+                            Text {
+                                text: "启用 AI 翻译";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: Theme.text;
                             }
                             Rectangle { horizontal-stretch: 1; }
-                            settings-switch := Switch {
-                                checked: root.settings-enabled;
-                                toggled => { root.settings-enabled = settings-switch.checked; }
+                            enabled-switch := Switch {
+                                checked <=> root.settings-enabled;
                             }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 10px;
-
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 5px;
-                            SectionLabel { text: "服务商"; }
-                            provider-combo := ComboBox {
-                                model: ["DeepSeek", "OpenAI", "Ollama（本地）", "自定义 OpenAI 兼容服务"];
-                                current-index: root.settings-provider-index;
-                                selected(value) => {
-                                    root.settings-provider = value;
-                                    root.settings-provider-index = provider-combo.current-index;
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 5px;
-                            SectionLabel { text: "模型"; }
-                            LineEdit {
-                                text <=> root.settings-model;
-                            }
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 5px;
-                        SectionLabel { text: "API Key"; }
-                        LineEdit {
-                            input-type: InputType.password;
-                            text <=> root.settings-key;
-                            placeholder-text: "留空则使用环境变量中的 Key";
                         }
                         Text {
-                            text: "Key 会使用系统凭据安全存储，不会以明文写入配置文件。";
+                            text: "没有中文字幕时，用所选模型把英文翻译为简体中文。每个文件仍可在列表中单独开关。";
                             font-size: 11px;
                             color: Theme.text-tertiary;
+                            wrap: word-wrap;
                         }
-                    }
 
-                    VerticalLayout {
-                        spacing: 5px;
-                        SectionLabel { text: "输出方式"; }
+                        Divider { }
+                        SectionLabel { text: "连接"; }
 
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 6px;
-                            background: Theme.surface-sunken;
-
-                            HorizontalLayout {
-                                x: 3px;
-                                y: 3px;
-                                width: parent.width - 6px;
-                                height: parent.height - 6px;
-                                spacing: 3px;
-                                SegmentOption {
-                                    label: "中英同条";
-                                    selected: root.settings-output-mode == 0;
-                                    clicked => { root.settings-output-mode = 0; }
-                                }
-                                SegmentOption {
-                                    label: "中英分条";
-                                    selected: root.settings-output-mode == 1;
-                                    clicked => { root.settings-output-mode = 1; }
-                                }
-                                SegmentOption {
-                                    label: "仅中文";
-                                    selected: root.settings-output-mode == 2;
-                                    clicked => { root.settings-output-mode = 2; }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "服务商"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            provider-combo := ComboBox {
+                                model: ["DeepSeek", "OpenAI", "Ollama 本地", "自定义 OpenAI 兼容"];
+                                current-index <=> root.settings-provider-index;
+                                selected(value) => {
+                                    root.provider-changed(provider-combo.current-index);
                                 }
                             }
                         }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 10px;
-
-                        Rectangle {
-                            height: 48px;
-                            horizontal-stretch: 1;
-                            border-radius: Theme.radius-md;
-                            border-width: 1px;
-                            border-color: Theme.border;
-
-                            HorizontalLayout {
-                                width: 100%;
-                                cross-axis-alignment: center;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 6px;
-
-                                VerticalLayout {
-                                    spacing: 1px;
-                                    alignment: center;
-                                    Text {
-                                        text: "翻译前生成剧情摘要";
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        color: Theme.text;
-                                    }
-                                    Text {
-                                        text: "提供人物与术语上下文";
-                                        font-size: 11px;
-                                        color: Theme.text-tertiary;
-                                    }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                summary-switch := Switch {
-                                    checked: root.settings-summary;
-                                    toggled => { root.settings-summary = summary-switch.checked; }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "Base URL"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit { text <=> root.settings-base-url; placeholder-text: "https://api.deepseek.com/v1"; }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "模型"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit { text <=> root.settings-model; placeholder-text: "deepseek-chat"; }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "API Key"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit {
+                                text <=> root.settings-key;
+                                input-type: InputType.password;
+                                placeholder-text: "可留空，改用环境变量";
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "或环境变量"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit { text <=> root.settings-key-env; placeholder-text: "DEEPSEEK_API_KEY"; }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "目标语言"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit { text <=> root.settings-target-language; }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "输出方式"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            output-combo := ComboBox {
+                                model: ["中英同条（中文在上）", "中英分条", "仅中文"];
+                                current-index <=> root.settings-output-mode;
+                                selected(value) => {
+                                    root.output-mode-changed(output-combo.current-index);
                                 }
                             }
                         }
 
-                        Rectangle {
-                            height: 48px;
-                            horizontal-stretch: 1;
-                            border-radius: Theme.radius-md;
-                            border-width: 1px;
-                            border-color: Theme.border;
-
-                            HorizontalLayout {
-                                width: 100%;
-                                cross-axis-alignment: center;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 6px;
-
-                                VerticalLayout {
-                                    spacing: 1px;
-                                    alignment: center;
-                                    Text {
-                                        text: "二次润色与审校";
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        color: Theme.text;
-                                    }
-                                    Text {
-                                        text: "质量更高，消耗更多 token";
-                                        font-size: 11px;
-                                        color: Theme.text-tertiary;
-                                    }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                polish-switch := Switch {
-                                    checked: root.settings-polish;
-                                    toggled => { root.settings-polish = polish-switch.checked; }
-                                }
+                        Divider { }
+                        SectionLabel { text: "影片资料（TMDB，可选）"; }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "API Key"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit {
+                                text <=> root.settings-tmdb-key;
+                                input-type: InputType.password;
+                                placeholder-text: "可留空，改用环境变量";
                             }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 10px;
+                            Text { text: "或环境变量"; width: 92px; font-size: 11.5px; color: Theme.text-secondary; vertical-alignment: center; }
+                            LineEdit { text <=> root.settings-tmdb-key-env; placeholder-text: "TMDB_API_KEY"; }
+                        }
+
+                        Divider { }
+                        SectionLabel { text: "高级参数"; }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "每批字幕条数"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 1; maximum: 200; value <=> root.settings-batch; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "上下文条数"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 0; maximum: 20; value <=> root.settings-context; }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "请求超时（秒）"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 10; maximum: 600; value <=> root.settings-timeout; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "重试次数"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 0; maximum: 10; value <=> root.settings-retries; }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "最大输出 tokens"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 512; maximum: 32768; step-size: 256; value <=> root.settings-max-tokens; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "temperature"; font-size: 11px; color: Theme.text-secondary; }
+                                LineEdit { text <=> root.settings-temperature; }
+                            }
+                        }
+
+                        Divider { }
+                        SectionLabel { text: "质量选项"; }
+                        glossary-check := CheckBox {
+                            text: "全片预分析：生成剧情摘要 + 人物/术语表";
+                            checked <=> root.settings-glossary;
+                        }
+                        polish-check := CheckBox {
+                            text: "二次润色（更自然，token 约翻倍）";
+                            checked <=> root.settings-polish;
+                        }
+                        review-check := CheckBox {
+                            text: "对照原文审校并自动修正（质量最高，token 消耗最大）";
+                            checked <=> root.settings-review;
+                        }
+
+                        HorizontalLayout {
+                            width: 100%;
+                            cross-axis-alignment: center;
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.settings-glossary-path;
+                                placeholder-text: "术语表文件（可选，JSON 或每行 英文 = 中文）";
+                            }
+                            Button {
+                                width: 76px;
+                                text: "浏览";
+                                clicked => { root.glossary-browse(); }
+                            }
+                        }
+
+                        Text {
+                            text: root.translation-status;
+                            font-size: 11px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Key 使用系统凭据加密保存；换电脑或换用户后需要重新填写。";
+                            font-size: 10.5px;
+                            color: Theme.text-tertiary;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -985,41 +952,194 @@ export component MainWindow inherits Window {
                 Divider { }
 
                 Rectangle {
-                    height: 54px;
+                    height: 50px;
                     HorizontalLayout {
                         width: 100%;
                         cross-axis-alignment: center;
-                        padding-left: 18px;
-                        padding-right: 12px;
-                        spacing: 10px;
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 8px;
 
-                        Text {
-                            text: "设置会立即生效，并写入 config.json";
-                            font-size: 11px;
-                            color: Theme.text-tertiary;
-                            vertical-alignment: center;
+                        Button {
+                            width: 88px;
+                            text: root.probing ? "检测中…" : "检测连接";
+                            enabled: !root.probing;
+                            clicked => { root.detect-translation(); }
                         }
                         Rectangle { horizontal-stretch: 1; }
                         Button {
-                            width: 74px;
+                            width: 76px;
                             text: "取消";
-                            clicked => {
-                                root.show-translation-settings = false;
-                                root.close-translation-settings();
-                            }
+                            clicked => { root.close-translation-settings(); }
                         }
                         Button {
-                            width: 100px;
+                            width: 90px;
                             text: "保存设置";
                             primary: true;
-                            clicked => {
-                                root.save-translation-settings();
-                                root.show-translation-settings = false;
-                            }
+                            clicked => { root.save-translation(); }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // ── 影片说明 ──────────────────────────────────────────────
+    if root.show-notes : Rectangle {
+        background: #00000055;
+
+        TouchArea {
+            clicked => { root.close-notes(); }
+        }
+
+        notes-card := Rectangle {
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            width: 660px;
+            height: 540px;
+            background: Theme.bg;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 6px;
+
+            TouchArea { }
+
+            VerticalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    height: 44px;
+                    HorizontalLayout {
+                        width: 100%;
+                        cross-axis-alignment: center;
+                        padding-left: 14px;
+                        padding-right: 8px;
+
+                        Text {
+                            text: "影片说明 / 翻译注解";
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        LinkButton {
+                            text: "×";
+                            font-size: 16px;
+                            clicked => { root.close-notes(); }
+                        }
+                    }
+                }
+
+                Divider { }
+
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 14px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "文件：" + root.notes-source;
+                        font-size: 11px;
+                        color: Theme.text-tertiary;
+                        overflow: elide;
+                    }
+
+                    TextEdit {
+                        vertical-stretch: 1;
+                        text <=> root.notes-text;
+                        wrap: word-wrap;
+                        placeholder-text: "例如：科幻动作片。主角 Neo 译「尼奥」，Trinity 译「崔蒂妮」。对白偏冷峻。";
+                    }
+
+                    HorizontalLayout {
+                        width: 100%;
+                        cross-axis-alignment: center;
+                        spacing: 8px;
+                        LineEdit {
+                            text <=> root.notes-query;
+                            placeholder-text: "输入片名，从 TMDB 获取资料";
+                        }
+                        Button {
+                            width: 96px;
+                            text: root.notes-lookup-running ? "查询中…" : "获取 TMDB 资料";
+                            enabled: !root.notes-lookup-running;
+                            clicked => { root.notes-lookup(); }
+                        }
+                    }
+
+                    Text {
+                        text: root.notes-status;
+                        font-size: 11px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    if root.notes-result != "" : HorizontalLayout {
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: root.notes-result;
+                            horizontal-stretch: 1;
+                            font-size: 11px;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                        Button {
+                            width: 84px;
+                            text: "填入说明";
+                            clicked => { root.notes-fill(); }
+                        }
+                    }
+                }
+
+                Divider { }
+
+                Rectangle {
+                    height: 50px;
+                    HorizontalLayout {
+                        width: 100%;
+                        cross-axis-alignment: center;
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "说明会作为高优先级上下文参与翻译。";
+                            font-size: 10.5px;
+                            color: Theme.text-tertiary;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            width: 66px;
+                            text: "清空";
+                            clicked => { root.notes-clear(); }
+                        }
+                        Button {
+                            width: 66px;
+                            text: "取消";
+                            clicked => { root.close-notes(); }
+                        }
+                        Button {
+                            width: 80px;
+                            text: "保存";
+                            primary: true;
+                            clicked => { root.notes-save(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 文件拖放
+    DropArea {
+        can-drop(event) => { return DragAction.copy; }
+        dropped(event) => {
+            root.drop-files(event);
+            return DragAction.copy;
         }
     }
 }

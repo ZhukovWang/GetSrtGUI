@@ -9,6 +9,7 @@ pub mod output;
 pub mod pipeline;
 pub mod secrets;
 pub mod settings;
+pub mod slint_app;
 pub mod subtitle;
 pub mod tools;
 pub mod translate;

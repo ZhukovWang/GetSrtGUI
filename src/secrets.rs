@@ -1,28 +1,52 @@
 use anyhow::{Result, bail};
 
-/// DPAPI ciphertext is stored as ASCII hex so the config stays JSON-friendly.
-/// The prefix also makes legacy plaintext values easy to recognize.
+/// DPAPI ciphertext is stored as ASCII hex on Windows. macOS and Linux store
+/// the secret in the OS keyring and keep only a marker in the config.
 pub const DPAPI_PREFIX: &str = "dpapi:v1:";
-/// Non-Windows builds use a clearly-marked development obfuscation. The
-/// shipping target is Windows; this exists only so the Linux test harness can
-/// round-trip secrets.
+pub const KEYRING_PREFIX: &str = "keyring:v1";
+/// Older Linux/macOS development builds used a reversible obfuscation. Keep
+/// reading it so an existing config can be migrated on the next save.
 pub const DEV_PREFIX: &str = "dev:v1:";
 
+const KEYRING_SERVICE: &str = "get-srt-gui";
+
 pub fn is_encrypted(stored: &str) -> bool {
-    stored.starts_with(DPAPI_PREFIX) || stored.starts_with(DEV_PREFIX)
+    stored.starts_with(DPAPI_PREFIX)
+        || stored.starts_with(KEYRING_PREFIX)
+        || stored.starts_with(DEV_PREFIX)
 }
 
-pub fn encrypt(plaintext: &str) -> Result<String> {
+/// Protect a secret. `account` is a stable identifier such as
+/// `translation_api_key`, used as the keyring user name.
+pub fn encrypt(plaintext: &str, account: &str) -> Result<String> {
     if plaintext.is_empty() {
         return Ok(String::new());
     }
     #[cfg(windows)]
     {
+        let _ = account;
         let ciphertext = dpapi_encrypt(plaintext.as_bytes())?;
         Ok(format!("{DPAPI_PREFIX}{}", to_hex(&ciphertext)))
     }
     #[cfg(not(windows))]
     {
+        // Unit tests must not touch the user's real keychain; they use the
+        // legacy local format so settings round-trips stay isolated.
+        if cfg!(test) {
+            let ciphertext = dev_encrypt(plaintext.as_bytes());
+            return Ok(format!("{DEV_PREFIX}{}", to_hex(&ciphertext)));
+        }
+        match keyring::Entry::new(KEYRING_SERVICE, account) {
+            Ok(entry) => match entry.set_password(plaintext) {
+                Ok(()) => return Ok(KEYRING_PREFIX.to_owned()),
+                Err(error) => log::warn!(
+                    "系统凭据存储不可用（{error}），本次改用本地混淆保存；建议改用环境变量"
+                ),
+            },
+            Err(error) => {
+                log::warn!("系统凭据存储不可用（{error}），本次改用本地混淆保存；建议改用环境变量")
+            }
+        }
         let ciphertext = dev_encrypt(plaintext.as_bytes());
         Ok(format!("{DEV_PREFIX}{}", to_hex(&ciphertext)))
     }
@@ -30,9 +54,16 @@ pub fn encrypt(plaintext: &str) -> Result<String> {
 
 /// Decrypt an encrypted value, or return legacy plaintext unchanged. Callers
 /// can use [`is_encrypted`] to decide whether to warn about old plaintext.
-pub fn decrypt(stored: &str) -> Result<String> {
+pub fn decrypt(stored: &str, account: &str) -> Result<String> {
     if stored.is_empty() {
         return Ok(String::new());
+    }
+    if stored.starts_with(KEYRING_PREFIX) {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, account)
+            .map_err(|error| anyhow::anyhow!("打开系统凭据存储失败：{error}"))?;
+        return entry
+            .get_password()
+            .map_err(|error| anyhow::anyhow!("读取系统凭据失败：{error}"));
     }
     if let Some(hex) = stored.strip_prefix(DPAPI_PREFIX) {
         let ciphertext = from_hex(hex)?;
@@ -44,7 +75,7 @@ pub fn decrypt(stored: &str) -> Result<String> {
         #[cfg(not(windows))]
         {
             let _ = ciphertext;
-            bail!("此配置由 Windows DPAPI 加密，当前平台无法解密；请在 Windows 上重新填写 Key");
+            bail!("此配置由 Windows DPAPI 加密，当前平台无法解密；请重新填写 Key");
         }
     }
     if let Some(hex) = stored.strip_prefix(DEV_PREFIX) {
@@ -197,34 +228,53 @@ mod tests {
 
     #[test]
     fn empty_value_stays_empty() {
-        assert_eq!(encrypt("").expect("encrypt empty"), "");
-        assert_eq!(decrypt("").expect("decrypt empty"), "");
+        assert_eq!(encrypt("", "test").expect("encrypt empty"), "");
+        assert_eq!(decrypt("", "test").expect("decrypt empty"), "");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn round_trips_secret_and_does_not_contain_plaintext() {
-        let encrypted = encrypt("sk-test-secret").expect("encrypt");
+    fn round_trips_dpapi_secret_and_does_not_contain_plaintext() {
+        let encrypted = encrypt("sk-test-secret", "test-account").expect("encrypt");
 
         assert!(is_encrypted(&encrypted));
         assert!(!encrypted.contains("sk-test-secret"));
-        assert_eq!(decrypt(&encrypted).expect("decrypt"), "sk-test-secret");
+        assert_eq!(
+            decrypt(&encrypted, "test-account").expect("decrypt"),
+            "sk-test-secret"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn round_trips_unix_secret_in_tests() {
+        let encrypted = encrypt("sk-test-secret", "test-account").expect("encrypt");
+        assert!(is_encrypted(&encrypted));
+        assert!(encrypted.starts_with(DEV_PREFIX));
+        assert_eq!(
+            decrypt(&encrypted, "test-account").expect("decrypt"),
+            "sk-test-secret"
+        );
     }
 
     #[test]
     fn returns_legacy_plaintext_unchanged() {
         assert!(!is_encrypted("sk-legacy"));
-        assert_eq!(decrypt("sk-legacy").expect("decrypt legacy"), "sk-legacy");
+        assert_eq!(
+            decrypt("sk-legacy", "test-account").expect("decrypt legacy"),
+            "sk-legacy"
+        );
     }
 
     #[test]
     fn rejects_malformed_hex() {
-        assert!(decrypt("dpapi:v1:xyz").is_err());
-        assert!(decrypt("dev:v1:0").is_err());
+        assert!(decrypt("dpapi:v1:xyz", "test").is_err());
+        assert!(decrypt("dev:v1:0", "test").is_err());
     }
 
     #[cfg(not(windows))]
     #[test]
     fn dpapi_prefix_is_rejected_without_windows() {
-        assert!(decrypt("dpapi:v1:00").is_err());
+        assert!(decrypt("dpapi:v1:00", "test").is_err());
     }
 }

@@ -5,8 +5,14 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(windows)]
 const MKVMERGE: &str = "mkvmerge.exe";
+#[cfg(windows)]
 const MKVEXTRACT: &str = "mkvextract.exe";
+#[cfg(not(windows))]
+const MKVMERGE: &str = "mkvmerge";
+#[cfg(not(windows))]
+const MKVEXTRACT: &str = "mkvextract";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPaths {
@@ -208,6 +214,18 @@ fn common_directories() -> impl Iterator<Item = PathBuf> {
                 .join("MKVToolNix"),
         );
     }
+    #[cfg(target_os = "macos")]
+    {
+        directories.push(PathBuf::from("/opt/homebrew/bin"));
+        directories.push(PathBuf::from("/usr/local/bin"));
+        directories.push(PathBuf::from("/Applications/MKVToolNix.app/Contents/MacOS"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        directories.push(PathBuf::from("/usr/bin"));
+        directories.push(PathBuf::from("/usr/local/bin"));
+        directories.push(PathBuf::from("/snap/bin"));
+    }
     directories.into_iter()
 }
 
@@ -219,35 +237,31 @@ mod tests {
     #[test]
     fn accepts_directory_with_both_expected_programs() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        fs::write(directory.path().join("mkvmerge.exe"), b"fixture").expect("mkvmerge fixture");
-        fs::write(directory.path().join("mkvextract.exe"), b"fixture").expect("mkvextract fixture");
+        fs::write(directory.path().join(MKVMERGE), b"fixture").expect("mkvmerge fixture");
+        fs::write(directory.path().join(MKVEXTRACT), b"fixture").expect("mkvextract fixture");
 
         let paths = validate_tool_files(directory.path()).expect("tool files");
 
-        assert_eq!(paths.mkvmerge, directory.path().join("mkvmerge.exe"));
-        assert_eq!(paths.mkvextract, directory.path().join("mkvextract.exe"));
+        assert_eq!(paths.mkvmerge, directory.path().join(MKVMERGE));
+        assert_eq!(paths.mkvextract, directory.path().join(MKVEXTRACT));
     }
 
     #[test]
     fn missing_extractor_names_the_missing_program() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        fs::write(directory.path().join("mkvmerge.exe"), b"fixture").expect("mkvmerge fixture");
+        fs::write(directory.path().join(MKVMERGE), b"fixture").expect("mkvmerge fixture");
 
         let error = validate_tool_files(directory.path()).expect_err("missing mkvextract");
 
-        assert!(error.to_string().contains("mkvextract.exe"));
+        assert!(error.to_string().contains(MKVEXTRACT));
     }
 
     #[test]
     fn full_validation_rejects_non_runnable_program() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        fs::write(directory.path().join("mkvmerge.exe"), b"not an executable")
-            .expect("mkvmerge fixture");
-        fs::write(
-            directory.path().join("mkvextract.exe"),
-            b"not an executable",
-        )
-        .expect("mkvextract fixture");
+        fs::write(directory.path().join(MKVMERGE), b"not an executable").expect("mkvmerge fixture");
+        fs::write(directory.path().join(MKVEXTRACT), b"not an executable")
+            .expect("mkvextract fixture");
 
         let error = validate_tool_dir(directory.path()).expect_err("invalid programs");
 

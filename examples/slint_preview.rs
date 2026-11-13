@@ -36,7 +36,8 @@ fn row(
         english: options(english),
         english_index,
         ai,
-        notes: notes.into(),
+        has_notes: !notes.is_empty(),
+        locked: false,
         status: status.into(),
         status_kind,
     }
@@ -282,20 +283,90 @@ fn screenshot(empty: bool) {
     );
 
     if !empty {
+        ui.set_settings_enabled(true);
+        ui.set_settings_provider_index(0);
+        ui.set_settings_base_url("https://api.deepseek.com/v1".into());
+        ui.set_settings_model("deepseek-chat".into());
+        ui.set_settings_key("sk-preview-key".into());
+        ui.set_settings_key_env("DEEPSEEK_API_KEY".into());
+        ui.set_settings_target_language("简体中文".into());
+        ui.set_settings_output_mode(0);
+        ui.set_settings_batch(30);
+        ui.set_settings_context(4);
+        ui.set_settings_timeout(120);
+        ui.set_settings_retries(3);
+        ui.set_settings_max_tokens(8192);
+        ui.set_settings_temperature("0.30".into());
+        ui.set_settings_glossary(true);
+        ui.set_settings_polish(true);
+        ui.set_settings_review(false);
+        ui.set_translation_status("已保存并启用：deepseek / deepseek-chat".into());
         ui.set_show_translation_settings(true);
-        window.request_redraw();
-        window.draw_if_needed(|renderer| {
-            renderer.render(&mut buffer, WIDTH as usize);
-        });
-        write_png(
-            "docs/preview/ui-preview-settings.png",
-            &buffer,
+        shot(
+            &ui,
+            &window,
+            &mut buffer,
+            "ui-preview-settings.png",
+            WIDTH,
+            HEIGHT,
+        );
+
+        ui.set_show_translation_settings(false);
+        ui.set_tool_dir(r"C:\Program Files\MKVToolNix".into());
+        ui.set_tool_status("MKVToolNix 已就绪：mkvmerge.exe / mkvextract.exe".into());
+        ui.set_tool_config_path(
+            r"配置文件：C:\Users\zhukov\AppData\Roaming\get-srt-gui\config.json".into(),
+        );
+        ui.set_show_tool_settings(true);
+        shot(
+            &ui,
+            &window,
+            &mut buffer,
+            "ui-preview-tool.png",
+            WIDTH,
+            HEIGHT,
+        );
+
+        ui.set_show_tool_settings(false);
+        ui.set_notes_source("流浪地球2.2023.2160p.BluRay.mkv".into());
+        ui.set_notes_text(
+            "科幻 / 灾难。刘培强译「刘培强」，MOSS 保留英文。\n数字生命派统一译「数字生命」。"
+                .into(),
+        );
+        ui.set_notes_query("流浪地球2".into());
+        ui.set_notes_status("匹配到：流浪地球2（2023），确认后可填入说明".into());
+        ui.set_notes_result(
+            "流浪地球2（2023）\n太阳即将毁灭，人类在地球表面建造巨大的推进器，寻找新的家园。"
+                .into(),
+        );
+        ui.set_show_notes(true);
+        shot(
+            &ui,
+            &window,
+            &mut buffer,
+            "ui-preview-notes.png",
             WIDTH,
             HEIGHT,
         );
     }
 
     println!("preview written");
+}
+
+fn shot(
+    ui: &MainWindow,
+    window: &Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    buffer: &mut [slint::Rgb8Pixel],
+    name: &str,
+    width: u32,
+    height: u32,
+) {
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        renderer.render(buffer, width as usize);
+    });
+    write_png(&format!("docs/preview/{name}"), buffer, width, height);
+    let _ = ui;
 }
 
 fn screenshot_empty() {

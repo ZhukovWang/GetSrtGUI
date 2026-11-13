@@ -1,6 +1,6 @@
 # 双语字幕导出
 
-一个 Windows 桌面工具。选择一批 MKV 文件后，程序会读取 MKV 的字幕轨道元数据，
+一个跨平台桌面工具（Windows / macOS / Linux）。选择一批 MKV 文件后，程序会读取 MKV 的字幕轨道元数据，
 自动寻找简体中文和英文字幕，按各自原时间轴写入同一个 SRT，并在源文件旁边生成结果。
 
 如果影片只有英文字幕，可以让 AI 把英文翻译成简体中文，再生成同一条 cue 内的
@@ -23,7 +23,7 @@
 - 支持二次润色、对照原文审校并自动修正，质量更高但 token 消耗更大。
 - 翻译请求失败会自动重试；条数不一致会重试、拆批，最后逐条兜底，避免整段漏译。
 - 已有同名输出时跳过，不会覆盖。
-- 使用 Windows 系统字体显示中文，不随程序分发字体文件。
+- 使用系统自带的中文字体和原生控件（Windows Fluent / macOS Cupertino），跟随系统强调色与浅色/深色模式。
 - 处理时可以取消；取消会终止当前正在运行的 `mkvmerge`/`mkvextract`。正在进行的
   模型网络请求无法立即中断，会在超时或完成后停止，然后不再发起新请求。
 - 输出目录不支持硬链接时（exFAT/FAT32 U 盘、部分 SMB/NAS 共享）会自动回退，
@@ -33,9 +33,9 @@
 
 ## 运行依赖
 
-- Windows 10/11。
-- 已安装 [MKVToolNix](https://mkvtoolnix.download/)，需要 `mkvmerge.exe` 和
-  `mkvextract.exe`。
+- Windows 10/11、macOS 或者 Linux（X11 / Wayland）。
+- 已安装 [MKVToolNix](https://mkvtoolnix.download/)，需要 `mkvmerge` 和
+  `mkvextract`（Windows 上是 `mkvmerge.exe` / `mkvextract.exe`）。
 - 使用 AI 翻译时需要能访问所选模型服务；本地 Ollama 不需要联网。
 
 程序会依次检查已保存的 MKVToolNix 目录、`PATH` 和常见安装目录。找不到时，
@@ -72,9 +72,10 @@
 
 ### API Key 和隐私
 
-- Key 在界面里填写，保存时用 Windows DPAPI 加密后写入 `config.json`。加密结果
-  只能由当前 Windows 用户在当前电脑解密；换电脑、换 Windows 用户或重装系统后，
-  需要重新填写 Key。
+- Key 在界面里填写。Windows 上使用 DPAPI 加密后写入 `config.json`；macOS/Linux
+  上写入系统钥匙串（Keychain / Secret Service），配置文件里只保存标记。
+- 换电脑、换用户或重装系统后，系统凭据可能不存在，需要重新填写 Key；也可以直接
+  改用环境变量。
 - 也可以留空 Key，改用环境变量；环境变量不会写入配置文件。
 - 旧版本留下的明文 Key 会在读取时提示，并在下次保存时自动加密。
 - 英文字幕文本会发送到你配置的模型服务。不要把包含敏感内容的字幕交给不可信的服务。
@@ -184,19 +185,19 @@ Morpheus = 墨菲斯
 
 ## 构建
 
-需要 Rust MSVC 工具链和 Visual Studio C++ Build Tools。`eframe 0.37` 要求
-Rust 1.95 或更新版本；如果 `cargo build` 提示 rustc 版本过低，先运行
-`rustup update stable`。
+需要 Rust 1.95 或更新版本，界面使用 Slint 1.18。
 
-```powershell
+- **Windows**：需要 MSVC 工具链和 Visual Studio C++ Build Tools。
+- **macOS**：需要 Xcode Command Line Tools。
+- **Linux**：需要 `pkg-config`、`libfontconfig1-dev`、`libxkbcommon-dev` 以及
+  Wayland/X11 开发包；不同发行版的包名略有差异。
+
+```bash
 cargo build --release
 ```
 
-生成的程序位于：
-
-```text
-target\release\get-srt-gui.exe
-```
+生成的程序位于 `target/release/`（Windows 为 `get-srt-gui.exe`，macOS/Linux 为
+`get-srt-gui`）。macOS 打包成 `.app`、Linux 生成 AppImage/deb 尚未提供脚本。
 
 exe 图标由 `build.rs` 在 Windows 构建时嵌入，资源定义在 `assets/app.rc`，
 图案源文件为 `assets/make_icon.py`。
@@ -226,18 +227,19 @@ Windows 上需要 GNU make。MSYS2 里通常可以直接用 `make`；如果只�
 `mingw32-make`，把上面的 `make` 换成 `mingw32-make` 即可。Git for Windows 自带的
 Git Bash 不一定包含 make，没有的话安装 MSYS2 即可。
 
-## 便携配置
+## 配置文件
 
-工具设置、翻译设置和 AI 服务配置只写入 exe 同目录的 `config.json`。配置不会写到
-`%APPDATA%`、用户目录或注册表。将 exe 和 `config.json` 一起移动即可保留配置。
-如果 exe 所在目录不可写，界面会报告保存失败；请把程序移动到可写目录。
-（日志在 exe 目录不可写时会回退到 `%TEMP%`，见下一节。）
+- **Windows**：`config.json` 位于 exe 同目录，保持便携；把 exe 和 `config.json`
+  一起移动即可保留配置。
+- **macOS**：`~/Library/Application Support/get-srt-gui/config.json`。
+- **Linux**：`$XDG_CONFIG_HOME/get-srt-gui/config.json`，默认是
+  `~/.config/get-srt-gui/config.json`。
 
-`translation.api_key` 和 `metadata.tmdb_api_key` 在磁盘上保存为 DPAPI 密文，
-格式类似 `dpapi:v1:...`；程序读取时会在内存中解密，不会把明文写回文件。
-但 DPAPI 是“当前 Windows 用户 + 当前电脑”绑定的：把 `config.json` 拷到另一台
-电脑或另一个 Windows 用户下，Key 无法解密，需要重新填写。共享配置前建议清空
-这两个字段，或改用 `translation.api_key_env` 和 `metadata.tmdb_api_key_env`。
+Windows 上 `translation.api_key` 和 `metadata.tmdb_api_key` 保存为 DPAPI 密文，
+格式类似 `dpapi:v1:...`。macOS/Linux 上密钥写入系统钥匙串，配置文件里只保存
+`keyring:v1` 标记。系统钥匙串不可用时，程序会退回本地混淆保存并在日志里警告；
+此时建议把 Key 留空，改用 `translation.api_key_env` 和
+`metadata.tmdb_api_key_env` 环境变量。
 
 保存后的 `api_key` / `tmdb_api_key` 字段会是密文，不要手动编辑；在界面里重新
 填写并保存即可。

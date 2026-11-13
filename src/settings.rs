@@ -316,12 +316,35 @@ impl fmt::Debug for TranslationConfig {
     }
 }
 
+/// Windows keeps the config next to the executable so the program stays
+/// portable. macOS and Linux use the per-user config directory, because the
+/// application bundle / install directory is usually read-only.
 pub fn config_path() -> Result<PathBuf> {
-    let executable = std::env::current_exe().context("locate current executable")?;
-    let directory = executable
-        .parent()
-        .context("current executable has no parent directory")?;
-    Ok(directory.join("config.json"))
+    #[cfg(windows)]
+    {
+        let executable = std::env::current_exe().context("locate current executable")?;
+        let directory = executable
+            .parent()
+            .context("current executable has no parent directory")?;
+        Ok(directory.join("config.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("get-srt-gui")
+            .join("config.json"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .context("neither XDG_CONFIG_HOME nor HOME is set")?;
+        Ok(base.join("get-srt-gui").join("config.json"))
+    }
 }
 
 pub fn load_from(path: &Path) -> AppConfig {
@@ -401,23 +424,30 @@ fn decrypt_secret_fields(config: &mut AppConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     decrypt_secret_field(
         &mut config.translation.api_key,
+        "translation_api_key",
         "翻译 API Key",
         &mut warnings,
     );
     decrypt_secret_field(
         &mut config.metadata.tmdb_api_key,
+        "tmdb_api_key",
         "TMDB API Key",
         &mut warnings,
     );
     warnings
 }
 
-fn decrypt_secret_field(value: &mut String, label: &str, warnings: &mut Vec<String>) {
+fn decrypt_secret_field(
+    value: &mut String,
+    account: &str,
+    label: &str,
+    warnings: &mut Vec<String>,
+) {
     if value.is_empty() {
         return;
     }
     let was_encrypted = secrets::is_encrypted(value);
-    match secrets::decrypt(value) {
+    match secrets::decrypt(value, account) {
         Ok(plaintext) => {
             if !was_encrypted {
                 warnings.push(format!("{label} 当前以明文保存；下次保存设置时会自动加密"));
@@ -432,16 +462,24 @@ fn decrypt_secret_field(value: &mut String, label: &str, warnings: &mut Vec<Stri
 }
 
 fn encrypt_secret_fields(config: &mut AppConfig) -> Result<()> {
-    encrypt_secret_field(&mut config.translation.api_key, "翻译 API Key")?;
-    encrypt_secret_field(&mut config.metadata.tmdb_api_key, "TMDB API Key")?;
+    encrypt_secret_field(
+        &mut config.translation.api_key,
+        "translation_api_key",
+        "翻译 API Key",
+    )?;
+    encrypt_secret_field(
+        &mut config.metadata.tmdb_api_key,
+        "tmdb_api_key",
+        "TMDB API Key",
+    )?;
     Ok(())
 }
 
-fn encrypt_secret_field(value: &mut String, label: &str) -> Result<()> {
+fn encrypt_secret_field(value: &mut String, account: &str, label: &str) -> Result<()> {
     if value.is_empty() || secrets::is_encrypted(value) {
         return Ok(());
     }
-    *value = secrets::encrypt(value).with_context(|| format!("加密{label}"))?;
+    *value = secrets::encrypt(value, account).with_context(|| format!("加密{label}"))?;
     Ok(())
 }
 
@@ -564,7 +602,9 @@ mod tests {
         assert!(!raw.contains("tmdb-secret"));
         assert!(!raw.contains("secret_warnings"));
         assert!(
-            raw.contains(secrets::DPAPI_PREFIX) || raw.contains(secrets::DEV_PREFIX),
+            raw.contains(secrets::DPAPI_PREFIX)
+                || raw.contains(secrets::KEYRING_PREFIX)
+                || raw.contains(secrets::DEV_PREFIX),
             "raw config should contain an encrypted payload"
         );
 

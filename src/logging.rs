@@ -94,9 +94,21 @@ pub fn open_log() {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = path();
+        if let Some(path) = path()
+            && let Err(error) = std::process::Command::new("open").arg(&path).spawn()
+        {
+            log::warn!("could not open log file {}: {error}", path.display());
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(path) = path()
+            && let Err(error) = std::process::Command::new("xdg-open").arg(&path).spawn()
+        {
+            log::warn!("could not open log file {}: {error}", path.display());
+        }
     }
 }
 

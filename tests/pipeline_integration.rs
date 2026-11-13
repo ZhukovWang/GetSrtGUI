@@ -136,9 +136,34 @@ fn translates_english_only_mkv_into_same_cue_bilingual_srt() {
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
         let (mut stream, _) = listener.accept().expect("accept model request");
-        let mut buffer = [0u8; 16384];
-        let read = stream.read(&mut buffer).expect("read model request");
-        let request = String::from_utf8_lossy(&buffer[..read]);
+        let mut request_bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).expect("read model request");
+            if read == 0 {
+                break;
+            }
+            request_bytes.extend_from_slice(&buffer[..read]);
+            if let Some(header_end) = request_bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&request_bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if request_bytes.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+        }
+        let request = String::from_utf8_lossy(&request_bytes);
         assert!(request.contains("User-provided film notes"));
         assert!(request.contains("科幻动作片"));
         let body = r#"{"choices":[{"message":{"content":"{\"translations\":[\"你好\",\"再见\"]}"},"finish_reason":"stop"}]}"#;
