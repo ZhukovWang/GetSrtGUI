@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const MKVMERGE: &str = "mkvmerge.exe";
 const MKVEXTRACT: &str = "mkvextract.exe";
@@ -10,6 +13,18 @@ pub struct ToolPaths {
     pub mkvmerge: PathBuf,
     pub mkvextract: PathBuf,
 }
+
+/// Error used to distinguish a user cancellation from a real command failure.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("operation cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 pub fn validate_tool_files(directory: &Path) -> Result<ToolPaths> {
     let mkvmerge = directory.join(MKVMERGE);
@@ -30,6 +45,7 @@ pub fn validate_tool_files(directory: &Path) -> Result<ToolPaths> {
 
 pub fn validate_tool_dir(directory: &Path) -> Result<ToolPaths> {
     let paths = validate_tool_files(directory)?;
+    log::debug!("checking MKVToolNix programs in {}", directory.display());
     run_version(&paths.mkvmerge, "mkvmerge")?;
     run_version(&paths.mkvextract, "mkvextract")?;
     Ok(paths)
@@ -47,23 +63,53 @@ fn discover_tools_from(
     fallback_directories: impl IntoIterator<Item = PathBuf>,
     validate: impl Fn(&Path) -> Result<ToolPaths>,
 ) -> Option<ToolPaths> {
-    if let Some(paths) = custom_dir.and_then(|directory| validate(directory).ok()) {
-        return Some(paths);
+    if let Some(directory) = custom_dir {
+        match validate(directory) {
+            Ok(paths) => {
+                log::info!("using saved MKVToolNix directory {}", directory.display());
+                return Some(paths);
+            }
+            Err(error) => {
+                log::debug!(
+                    "saved MKVToolNix directory {} is not usable: {error:#}",
+                    directory.display()
+                );
+            }
+        }
     }
 
-    fallback_directories
-        .into_iter()
-        .find_map(|directory| validate(&directory).ok())
+    for directory in fallback_directories {
+        match validate(&directory) {
+            Ok(paths) => {
+                log::info!("using MKVToolNix directory {}", directory.display());
+                return Some(paths);
+            }
+            Err(error) => {
+                log::debug!(
+                    "MKVToolNix candidate {} is not usable: {error:#}",
+                    directory.display()
+                );
+            }
+        }
+    }
+
+    None
 }
 
 fn run_version(executable: &Path, name: &str) -> Result<()> {
-    let status = process_command(executable)
+    let output = process_command(executable)
         .arg("--version")
-        .status()
+        .output()
         .with_context(|| format!("start {name} at {}", executable.display()))?;
-    if !status.success() {
-        anyhow::bail!("{name} version check failed with {status}");
+    if !output.status.success() {
+        anyhow::bail!("{name} version check failed with {}", output.status);
     }
+    let version = String::from_utf8_lossy(&output.stdout);
+    let version = version.lines().next().unwrap_or("").trim();
+    log::info!(
+        "{name} version check ok: {version} ({})",
+        executable.display()
+    );
     Ok(())
 }
 
@@ -76,6 +122,69 @@ pub(crate) fn process_command(executable: &Path) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// Runs a command. When `cancel` is supplied, the child process is polled and
+/// terminated if the flag is set, so a stuck network share can be cancelled.
+pub(crate) fn run_command(mut command: Command, cancel: Option<&AtomicBool>) -> Result<Output> {
+    log::info!("running {command:?}");
+    let Some(cancel) = cancel else {
+        return command.output().context("start command");
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled.into());
+    }
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().context("start command")?;
+    let stdout = child.stdout.take().context("capture command stdout")?;
+    let stderr = child.stderr.take().context("capture command stderr")?;
+    let stdout_reader = std::thread::spawn(move || read_all(stdout));
+    let stderr_reader = std::thread::spawn(move || read_all(stderr));
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(error).context("wait for command");
+            }
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            log::info!("cancelling running command with pid {}", child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(Cancelled.into());
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_all(mut reader: impl Read) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let _ = reader.read_to_end(&mut buffer);
+    buffer
 }
 
 fn path_directories() -> impl Iterator<Item = PathBuf> {

@@ -1,6 +1,6 @@
 use crate::jobs::JobEvent::{Cancelled, Failed, Finished, Started};
 use crate::pipeline::{ProcessReport, process_file};
-use crate::tools::ToolPaths;
+use crate::tools::{Cancelled as CancelledError, ToolPaths};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -41,6 +41,7 @@ pub fn spawn(
 ) -> mpsc::Receiver<JobEvent> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        log::info!("starting batch of {} file(s)", requests.len());
         for (index, request) in requests.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 let _ = sender.send(Cancelled {
@@ -70,22 +71,42 @@ pub fn spawn(
                 &request.source,
                 request.chinese_id,
                 request.english_id,
+                Some(cancel.as_ref()),
             ) {
-                Ok(report) => Finished {
-                    index,
-                    source: request.source,
-                    report,
-                },
-                Err(error) => Failed {
-                    index,
-                    source: request.source,
-                    error: error.to_string(),
-                },
+                Ok(report) => {
+                    log::info!(
+                        "finished {} -> {}",
+                        request.source.display(),
+                        report.output.display()
+                    );
+                    Finished {
+                        index,
+                        source: request.source,
+                        report,
+                    }
+                }
+                Err(error) => {
+                    if error.is::<CancelledError>() {
+                        log::info!("cancelled {}", request.source.display());
+                        Cancelled {
+                            index,
+                            source: request.source,
+                        }
+                    } else {
+                        log::error!("failed {}: {error:#}", request.source.display());
+                        Failed {
+                            index,
+                            source: request.source,
+                            error: format!("{error:#}"),
+                        }
+                    }
+                }
             };
             if sender.send(event).is_err() {
                 return;
             }
         }
+        log::info!("batch finished");
     });
     receiver
 }

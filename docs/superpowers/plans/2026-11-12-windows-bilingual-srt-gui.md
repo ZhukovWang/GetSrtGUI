@@ -18,9 +18,8 @@
 - Missing or invalid custom tool configuration falls back only to `PATH` and standard MKVToolNix install directories.
 - Use argument arrays for subprocesses; never build `cmd.exe` or PowerShell command strings.
 - Support `S_TEXT/UTF8`, `S_TEXT/ASS`, and `S_TEXT/SSA`; reject image subtitle codecs with a clear message.
-- Default output is `<source-stem>.zh-en.srt` next to the source; never overwrite an existing output.
-- Bilingual cue order is Chinese first, English second, using the matched Chinese cue's time range.
-- Keep unmatched Chinese and English cues instead of silently dropping them.
+- Default output is `<source-stem>.chs.srt` next to the source; never overwrite an existing output.
+- Keep Chinese and English cues on their original timelines as separate cues; do not mix their text.
 - The workspace currently has no Git repository. Do not initialize or commit unless the user asks; use the verification checkpoints in this plan.
 
 ## Review Focus
@@ -210,8 +209,8 @@ Expected: PASS.
 **Interfaces:**
 - Consumes: `subtitle::Cue`.
 - Produces:
-  - `subtitle::merge::merge_bilingual(chinese: &[Cue], english: &[Cue]) -> MergeResult`
-  - `subtitle::merge::MergeResult { cues: Vec<Cue>, matched: usize, chinese_only: usize, english_only: usize }`
+  - `subtitle::merge::combine_tracks(chinese: &[Cue], english: &[Cue]) -> MergeResult`
+  - `subtitle::merge::MergeResult { cues: Vec<Cue>, chinese_cues: usize, english_cues: usize }`
   - `output::output_path(source: &Path) -> PathBuf`
   - `output::write_new_atomic(target: &Path, contents: &str) -> anyhow::Result<()>`
 
@@ -265,7 +264,7 @@ Expected: PASS.
 - Produces:
   - `pipeline::scan_file(tools: &ToolPaths, path: &Path) -> anyhow::Result<MkvMetadata>`
   - `pipeline::process_file(tools: &ToolPaths, path: &Path, chinese_id: u64, english_id: u64) -> anyhow::Result<ProcessReport>`
-  - `pipeline::ProcessReport { output: PathBuf, matched: usize, chinese_only: usize, english_only: usize }`
+  - `pipeline::ProcessReport { output: PathBuf, chinese_cues: usize, english_cues: usize }`
   - `jobs::JobRequest { source: PathBuf, chinese_id: u64, english_id: u64 }`
   - `jobs::JobEvent::{Started, Finished, Failed, Cancelled}`
   - `jobs::spawn(tools: ToolPaths, requests: Vec<JobRequest>, cancel: Arc<AtomicBool>) -> Receiver<JobEvent>`

@@ -33,11 +33,30 @@ pub fn config_path() -> Result<PathBuf> {
 pub fn load_from(path: &Path) -> AppConfig {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(_) => return AppConfig::default(),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("could not read config {}: {error}", path.display());
+            }
+            return AppConfig::default();
+        }
     };
     match serde_json::from_slice::<AppConfig>(&bytes) {
-        Ok(config) if config.version == CONFIG_VERSION => config,
-        _ => AppConfig::default(),
+        Ok(config) if config.version == CONFIG_VERSION => {
+            log::info!("loaded config {}", path.display());
+            config
+        }
+        Ok(config) => {
+            log::warn!(
+                "config {} uses unsupported version {}",
+                path.display(),
+                config.version
+            );
+            AppConfig::default()
+        }
+        Err(error) => {
+            log::warn!("config {} is invalid JSON: {error}", path.display());
+            AppConfig::default()
+        }
     }
 }
 
@@ -63,15 +82,15 @@ pub fn save_to(path: &Path, config: &AppConfig) -> Result<()> {
         file.sync_all()
             .with_context(|| format!("flush temporary config {}", temporary.display()))?;
 
-        if path.exists() {
-            fs::remove_file(path)
-                .with_context(|| format!("replace existing config {}", path.display()))?;
-        }
+        // On Windows, rename replaces an existing file; keep the old config
+        // intact if the replacement fails instead of deleting it first.
         fs::rename(&temporary, path)
             .with_context(|| format!("move temporary config into {}", path.display()))
     })();
 
-    if result.is_err() {
+    if result.is_ok() {
+        log::info!("saved config {}", path.display());
+    } else {
         let _ = fs::remove_file(&temporary);
     }
     result
@@ -110,6 +129,31 @@ mod tests {
         save_to(&path, &config).expect("save config");
 
         assert_eq!(load_from(&path), config);
+    }
+
+    #[test]
+    fn overwrites_existing_config_without_leaving_temporary_files() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.json");
+        let first = AppConfig {
+            version: 1,
+            mkvtoolnix_dir: Some(std::path::PathBuf::from(r"C:\Tools\One")),
+        };
+        let second = AppConfig {
+            version: 1,
+            mkvtoolnix_dir: Some(std::path::PathBuf::from(r"C:\Tools\Two")),
+        };
+
+        save_to(&path, &first).expect("save first config");
+        save_to(&path, &second).expect("save second config");
+
+        assert_eq!(load_from(&path), second);
+        assert_eq!(
+            fs::read_dir(directory.path())
+                .expect("read directory")
+                .count(),
+            1
+        );
     }
 
     #[test]

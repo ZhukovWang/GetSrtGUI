@@ -39,7 +39,7 @@ fn create_fixture_mkv(tools: &ToolPaths, directory: &Path) -> std::path::PathBuf
 }
 
 #[test]
-fn creates_one_bilingual_srt_from_real_mkv() {
+fn creates_separate_chinese_and_english_cues_from_real_mkv() {
     let Some(tools) = installed_tools() else {
         eprintln!("SKIP: MKVToolNix is not installed");
         return;
@@ -47,21 +47,30 @@ fn creates_one_bilingual_srt_from_real_mkv() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let mkv = create_fixture_mkv(&tools, directory.path());
 
-    let metadata = scan_file(&tools, &mkv).expect("scan fixture");
+    let metadata = scan_file(&tools, &mkv, None).expect("scan fixture");
     let suggestion = suggest_tracks(&metadata);
     let report = process_file(
         &tools,
         &mkv,
         suggestion.chinese.expect("Chinese track"),
         suggestion.english.expect("English track"),
+        None,
     )
     .expect("process fixture");
 
-    let output = fs::read_to_string(&report.output).expect("read bilingual output");
+    let output = fs::read_to_string(&report.output).expect("read combined output");
     assert_eq!(report.output, output_path(&mkv));
-    assert_eq!(report.matched, 2);
-    assert!(output.contains("你好\nHello"));
-    assert!(output.contains("再见\nGoodbye"));
+    assert!(report.output.to_string_lossy().ends_with(".chs.srt"));
+    assert_eq!(report.chinese_cues, 2);
+    assert_eq!(report.english_cues, 2);
+    let cues = get_srt_gui::subtitle::srt::parse(&output).expect("parse combined output");
+    let texts = cues
+        .iter()
+        .map(|cue| cue.lines.join("|"))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["你好", "Hello", "再见", "Goodbye"]);
+    assert!(!output.contains("你好\nHello"));
+    assert!(!output.contains("再见\nGoodbye"));
 }
 
 #[test]
@@ -72,7 +81,7 @@ fn refuses_to_overwrite_existing_bilingual_srt() {
     };
     let directory = tempfile::tempdir().expect("temporary directory");
     let mkv = create_fixture_mkv(&tools, directory.path());
-    let metadata = scan_file(&tools, &mkv).expect("scan fixture");
+    let metadata = scan_file(&tools, &mkv, None).expect("scan fixture");
     let suggestion = suggest_tracks(&metadata);
     let target = output_path(&mkv);
     fs::write(&target, "existing output").expect("existing output fixture");
@@ -82,6 +91,7 @@ fn refuses_to_overwrite_existing_bilingual_srt() {
         &mkv,
         suggestion.chinese.expect("Chinese track"),
         suggestion.english.expect("English track"),
+        None,
     )
     .expect_err("must not overwrite");
 

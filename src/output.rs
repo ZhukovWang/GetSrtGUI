@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn output_path(source: &Path) -> PathBuf {
-    source.with_extension("zh-en.srt")
+    source.with_extension("chs.srt")
 }
 
 pub fn write_new_atomic(target: &Path, contents: &str) -> Result<()> {
@@ -28,28 +28,86 @@ pub fn write_new_atomic(target: &Path, contents: &str) -> Result<()> {
         counter
     ));
 
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .with_context(|| format!("create temporary output {}", temporary.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("write temporary output {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flush temporary output {}", temporary.display()))?;
-        drop(file);
+    write_file_new(&temporary, contents)?;
 
-        fs::hard_link(&temporary, target)
-            .with_context(|| format!("create output without overwriting {}", target.display()))?;
-        fs::remove_file(&temporary)
-            .with_context(|| format!("remove temporary output {}", temporary.display()))
+    match fs::hard_link(&temporary, target) {
+        Ok(()) => {
+            remove_temporary(&temporary);
+            Ok(())
+        }
+        Err(link_error) => {
+            if target.exists() {
+                let _ = fs::remove_file(&temporary);
+                bail!("output already exists: {}", target.display());
+            }
+
+            // Hard links are unavailable on exFAT/FAT32 and on many SMB/NAS
+            // shares. Fall back to creating the target directly, still without
+            // replacing an existing file.
+            log::warn!(
+                "hard link unavailable for {} ({link_error}); writing the output directly",
+                target.display()
+            );
+            match OpenOptions::new().write(true).create_new(true).open(target) {
+                Ok(file) => {
+                    let result = write_open_file(file, contents, target);
+                    if result.is_ok() {
+                        remove_temporary(&temporary);
+                    } else {
+                        let _ = fs::remove_file(&temporary);
+                    }
+                    result
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&temporary);
+                    bail!("output already exists: {}", target.display());
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary);
+                    Err(error).with_context(|| format!("create output {}", target.display()))
+                }
+            }
+        }
+    }
+}
+
+fn write_file_new(path: &Path, contents: &str) -> Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create output {}", path.display()))?;
+    write_open_file(file, contents, path)
+}
+
+fn write_open_file(mut file: fs::File, contents: &str, path: &Path) -> Result<()> {
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
     })();
 
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    if let Err(error) = result {
+        drop(file);
+        if let Err(remove_error) = fs::remove_file(path) {
+            log::warn!(
+                "could not remove incomplete output {}: {remove_error}",
+                path.display()
+            );
+        }
+        return Err(error).with_context(|| format!("write output {}", path.display()));
     }
-    result
+    Ok(())
+}
+
+fn remove_temporary(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        // Antivirus/indexers and SMB servers can briefly lock the temporary
+        // file. The output itself is already complete, so this is not fatal.
+        log::warn!(
+            "could not remove temporary output {}: {error}",
+            path.display()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -63,19 +121,19 @@ mod tests {
 
         assert_eq!(
             output_path(source),
-            std::path::PathBuf::from(r"F:\Videos\电影.zh-en.srt")
+            std::path::PathBuf::from(r"F:\Videos\电影.chs.srt")
         );
     }
 
     #[test]
     fn existing_target_is_rejected_without_changing_it() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let target = directory.path().join("movie.zh-en.srt");
+        let target = directory.path().join("movie.chs.srt");
         fs::write(&target, "original").expect("existing output fixture");
 
         let error = write_new_atomic(&target, "replacement").expect_err("must not overwrite");
 
-        assert!(error.to_string().contains("movie.zh-en.srt"));
+        assert!(error.to_string().contains("movie.chs.srt"));
         assert_eq!(
             fs::read_to_string(&target).expect("read original"),
             "original"
@@ -85,7 +143,7 @@ mod tests {
     #[test]
     fn successful_write_is_exact_and_leaves_no_temporary_file() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let target = directory.path().join("movie.zh-en.srt");
+        let target = directory.path().join("movie.chs.srt");
 
         write_new_atomic(&target, "1\n00:00:00,000 --> 00:00:01,000\n中文\n")
             .expect("write output");

@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
+const STATUS_REASON_CHARS: usize = 32;
+const BOTTOM_REASON_CHARS: usize = 160;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RowStatus {
     NeedsTools,
@@ -91,6 +94,12 @@ impl FileRow {
 
     fn apply_metadata(&mut self, metadata: MkvMetadata) {
         let suggestion = suggest_tracks(&metadata);
+        log::info!(
+            "{}: selected Chinese track {:?}, English track {:?}",
+            self.source.display(),
+            suggestion.chinese,
+            suggestion.english
+        );
         self.track_options = subtitle_tracks(&metadata)
             .into_iter()
             .map(track_option)
@@ -102,6 +111,13 @@ impl FileRow {
         } else {
             RowStatus::Ready
         };
+        if !suggestion.warnings.is_empty() {
+            log::info!(
+                "{}: {}",
+                self.source.display(),
+                suggestion.warnings.join("; ")
+            );
+        }
         self.warnings = suggestion.warnings;
         self.error = None;
         self.metadata = Some(metadata);
@@ -115,6 +131,29 @@ impl FileRow {
             self.status = RowStatus::NeedsConfirmation;
         }
     }
+
+    /// Status text shown in the table. Failures and skips carry a short reason
+    /// so the user does not have to hover or open the log for the common cases.
+    fn status_text(&self) -> String {
+        match (&self.status, self.error.as_deref()) {
+            (RowStatus::Failed, Some(error)) => {
+                format!("失败：{}", summarize_error(error, STATUS_REASON_CHARS))
+            }
+            (RowStatus::Skipped, Some(error)) if is_existing_output_error(error) => {
+                "跳过：输出文件已存在".to_owned()
+            }
+            (RowStatus::Skipped, Some(error)) => {
+                format!("跳过：{}", summarize_error(error, STATUS_REASON_CHARS))
+            }
+            _ => self.status.label().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FailureInfo {
+    file_name: String,
+    error: String,
 }
 
 struct ScanEvent {
@@ -132,11 +171,16 @@ pub struct AppState {
     tool_status: String,
     show_tool_settings: bool,
     last_status: String,
+    last_failure: Option<FailureInfo>,
     running: bool,
     progress_total: usize,
     progress_done: usize,
+    progress_failed: usize,
+    progress_skipped: usize,
+    progress_cancelled: usize,
     scan_rx: Option<Receiver<ScanEvent>>,
     scan_pending: usize,
+    tool_discovery: Option<Receiver<Option<ToolPaths>>>,
     job_rx: Option<Receiver<JobEvent>>,
     job_row_indices: Vec<usize>,
     cancel: Option<Arc<AtomicBool>>,
@@ -144,18 +188,21 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn load() -> Self {
+    pub fn load(ctx: &egui::Context) -> Self {
         let path = config_path().unwrap_or_else(|_| PathBuf::from("config.json"));
         let config = load_from(&path);
-        Self::from_config(path, config)
+        let mut state = Self::from_config(path, config);
+        state.start_tool_discovery(ctx.clone());
+        state
     }
 
     fn from_config(path: PathBuf, config: AppConfig) -> Self {
-        let tools = discover_tools(config.mkvtoolnix_dir.as_deref());
-        let tool_status = match &tools {
-            Some(_) => "MKVToolNix 已就绪".to_owned(),
-            None => "未找到 MKVToolNix，请打开工具设置".to_owned(),
-        };
+        log::info!(
+            "config path: {} (saved MKVToolNix directory: {:?})",
+            path.display(),
+            config.mkvtoolnix_dir
+        );
+        let tool_status = "正在检测 MKVToolNix...".to_owned();
         Self {
             rows: Vec::new(),
             config_path: path,
@@ -165,15 +212,20 @@ impl AppState {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             config,
-            tools,
+            tools: None,
             tool_status,
             show_tool_settings: false,
             last_status: "拖入 MKV 文件或使用上方按钮添加".to_owned(),
+            last_failure: None,
             running: false,
             progress_total: 0,
             progress_done: 0,
+            progress_failed: 0,
+            progress_skipped: 0,
+            progress_cancelled: 0,
             scan_rx: None,
             scan_pending: 0,
+            tool_discovery: None,
             job_rx: None,
             job_row_indices: Vec::new(),
             cancel: None,
@@ -192,7 +244,72 @@ impl AppState {
         self
     }
 
+    fn start_tool_discovery(&mut self, ctx: egui::Context) {
+        if self.tool_discovery.is_some() {
+            return;
+        }
+        let custom_dir = self.config.mkvtoolnix_dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.tool_discovery = Some(receiver);
+        self.tool_status = "正在检测 MKVToolNix...".to_owned();
+        log::info!("detecting MKVToolNix (saved directory: {custom_dir:?})");
+        std::thread::spawn(move || {
+            let result = discover_tools(custom_dir.as_deref());
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_tool_discovery(&mut self) {
+        let Some(receiver) = self.tool_discovery.take() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => self.apply_discovered_tools(result),
+            Err(TryRecvError::Empty) => {
+                self.tool_discovery = Some(receiver);
+            }
+            Err(TryRecvError::Disconnected) => {
+                log::error!("MKVToolNix discovery thread ended without a result");
+                self.apply_discovered_tools(None);
+            }
+        }
+    }
+
+    fn apply_discovered_tools(&mut self, tools: Option<ToolPaths>) {
+        match tools {
+            Some(tools) => {
+                log::info!(
+                    "MKVToolNix ready: {} / {}",
+                    tools.mkvmerge.display(),
+                    tools.mkvextract.display()
+                );
+                self.tools = Some(tools);
+                self.tool_status = "MKVToolNix 已就绪".to_owned();
+                for row in &mut self.rows {
+                    if row.metadata.is_none()
+                        && matches!(&row.status, RowStatus::NeedsTools | RowStatus::AwaitingScan)
+                    {
+                        row.status = RowStatus::AwaitingScan;
+                    }
+                }
+                self.start_scan();
+            }
+            None => {
+                log::warn!("MKVToolNix was not found");
+                self.tools = None;
+                self.tool_status = "未找到 MKVToolNix，请打开工具设置".to_owned();
+                for row in &mut self.rows {
+                    if row.metadata.is_none() {
+                        row.status = RowStatus::NeedsTools;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn add_paths(&mut self, paths: &[PathBuf]) {
+        log::info!("adding {} selected path(s)", paths.len());
         let mut known = self
             .rows
             .iter()
@@ -204,14 +321,15 @@ impl AppState {
                 let entries = match std::fs::read_dir(path) {
                     Ok(entries) => entries,
                     Err(error) => {
+                        log::error!("could not read directory {}: {error}", path.display());
                         self.last_status = format!("无法读取目录 {}: {error}", path.display());
                         continue;
                     }
                 };
                 entries
                     .filter_map(std::result::Result::ok)
+                    .filter(is_mkv_entry)
                     .map(|entry| entry.path())
-                    .filter(|path| is_mkv(path))
                     .collect::<Vec<_>>()
             } else if is_mkv(path) {
                 vec![path.clone()]
@@ -221,6 +339,7 @@ impl AppState {
             for candidate in candidates {
                 let normalized = normalized_path(&candidate);
                 if !known.insert(normalized) {
+                    log::debug!("skipping duplicate {}", candidate.display());
                     continue;
                 }
                 let token = self.take_scan_token();
@@ -229,6 +348,7 @@ impl AppState {
                 } else {
                     RowStatus::NeedsTools
                 };
+                log::debug!("added source {}", candidate.display());
                 self.rows.push(FileRow::new(candidate, status, token));
                 added += 1;
             }
@@ -236,6 +356,7 @@ impl AppState {
         if added == 0 {
             self.last_status = "没有新增 MKV 文件".to_owned();
         } else {
+            log::info!("added {added} MKV file(s)");
             self.last_status = format!("已添加 {added} 个文件");
             self.start_scan();
         }
@@ -266,6 +387,10 @@ impl AppState {
                     row.error = None;
                 }
                 _ => {
+                    log::warn!(
+                        "skipping {}: missing Chinese or English subtitle track",
+                        row.source.display()
+                    );
                     row.status = RowStatus::Skipped;
                     row.error = Some("缺少中文或英文字幕轨道".to_owned());
                 }
@@ -279,10 +404,18 @@ impl AppState {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.job_row_indices = row_indices;
+        log::info!(
+            "starting job batch with {} file(s)",
+            self.job_row_indices.len()
+        );
         self.job_rx = Some(spawn_jobs(tools, requests, cancel));
         self.running = true;
         self.progress_total = self.job_row_indices.len();
         self.progress_done = 0;
+        self.progress_failed = 0;
+        self.progress_skipped = 0;
+        self.progress_cancelled = 0;
+        self.last_failure = None;
         self.last_status = "开始生成双语字幕".to_owned();
         ctx.request_repaint();
     }
@@ -290,15 +423,24 @@ impl AppState {
     pub fn cancel_jobs(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
-            self.last_status = "正在取消，将在当前文件结束后停止".to_owned();
+            log::info!("cancellation requested");
+            self.last_status = "正在取消，将终止当前命令".to_owned();
         }
     }
 
     pub fn detect_tool_directory(&mut self) -> Result<()> {
         let directory = PathBuf::from(self.tool_directory_input.trim());
+        if directory.as_os_str().is_empty() {
+            bail!("请选择 MKVToolNix 目录");
+        }
         let paths = validate_tool_dir(&directory)?;
         self.tool_status = format!(
             "检测成功：{} / {}",
+            paths.mkvmerge.display(),
+            paths.mkvextract.display()
+        );
+        log::info!(
+            "tool check succeeded: {} / {}",
             paths.mkvmerge.display(),
             paths.mkvextract.display()
         );
@@ -306,30 +448,38 @@ impl AppState {
     }
 
     pub fn save_tool_directory(&mut self) -> Result<()> {
+        if self.running {
+            bail!("正在处理文件，暂时不能修改工具设置");
+        }
         let directory = PathBuf::from(self.tool_directory_input.trim());
         if directory.as_os_str().is_empty() {
             bail!("请选择 MKVToolNix 目录");
         }
+        // std::path::absolute avoids the extended-length `\\?\` prefixes that
+        // canonicalize() produces on Windows.
+        let directory = std::path::absolute(&directory).unwrap_or_else(|_| directory.clone());
         let paths = validate_tool_dir(&directory)?;
-        let directory = directory
-            .canonicalize()
-            .unwrap_or_else(|_| directory.clone());
         let mut next_config = self.config.clone();
         next_config.version = 1;
         next_config.mkvtoolnix_dir = Some(directory.clone());
         save_to(&self.config_path, &next_config)?;
 
+        // A startup discovery thread may still be running; ignore its result
+        // now that the user has chosen a directory explicitly.
+        self.tool_discovery = None;
         self.config = next_config;
         self.tools = Some(paths);
         self.tool_directory_input = directory.display().to_string();
         self.tool_status = "设置已保存，正在重新扫描文件".to_owned();
         self.last_status = "MKVToolNix 设置已保存".to_owned();
+        log::info!("saved MKVToolNix directory {}", directory.display());
         self.show_tool_settings = false;
         self.rescan_all();
         Ok(())
     }
 
     pub fn handle_events(&mut self) {
+        self.handle_tool_discovery();
         self.handle_scan_events();
         self.handle_job_events();
     }
@@ -356,8 +506,15 @@ impl AppState {
                     match event.result {
                         Ok(metadata) => row.apply_metadata(metadata),
                         Err(error) => {
+                            log::error!("scan failed for {}: {error}", row.source.display());
+                            let file_name = file_name(&row.source);
                             row.status = RowStatus::Failed;
-                            row.error = Some(error);
+                            row.error = Some(error.clone());
+                            self.last_status = format!(
+                                "扫描失败：{}",
+                                summarize_error(&error, BOTTOM_REASON_CHARS)
+                            );
+                            self.last_failure = Some(FailureInfo { file_name, error });
                         }
                     }
                 }
@@ -396,10 +553,25 @@ impl AppState {
         } else {
             self.running = false;
             self.cancel = None;
-            self.last_status = format!(
-                "处理结束：完成 {} / {}",
-                self.progress_done, self.progress_total
+            log::info!(
+                "batch ended: {} of {} file(s) reached a terminal state",
+                self.progress_done,
+                self.progress_total
             );
+            let succeeded = self.progress_done.saturating_sub(
+                self.progress_failed + self.progress_skipped + self.progress_cancelled,
+            );
+            let mut summary = format!("处理结束：成功 {succeeded} / {}", self.progress_total);
+            if self.progress_failed > 0 {
+                summary.push_str(&format!("，失败 {}", self.progress_failed));
+            }
+            if self.progress_skipped > 0 {
+                summary.push_str(&format!("，跳过 {}", self.progress_skipped));
+            }
+            if self.progress_cancelled > 0 {
+                summary.push_str(&format!("，取消 {}", self.progress_cancelled));
+            }
+            self.last_status = summary;
         }
     }
 
@@ -417,36 +589,47 @@ impl AppState {
             return;
         };
         match event {
-            JobEvent::Started { .. } => row.status = RowStatus::Processing,
+            JobEvent::Started { .. } => {
+                row.status = RowStatus::Processing;
+                log::info!("started {}", row.source.display());
+            }
             JobEvent::Finished { report, .. } => {
                 row.status = RowStatus::Finished;
                 row.error = None;
-                if report.chinese_only + report.english_only > 0 {
-                    row.warnings = vec![format!(
-                        "{} 条中文、{} 条英文未配对",
-                        report.chinese_only, report.english_only
-                    )];
-                }
                 self.progress_done += 1;
+                log::info!("finished {}", report.output.display());
                 self.last_status = format!("已生成 {}", report.output.display());
             }
             JobEvent::Failed { error, .. } => {
-                row.status = if error.contains("output already exists") {
+                let skipped = is_existing_output_error(&error);
+                row.status = if skipped {
                     RowStatus::Skipped
                 } else {
                     RowStatus::Failed
                 };
                 row.error = Some(error.clone());
+                let file_name = file_name(&row.source);
                 self.progress_done += 1;
-                self.last_status = if row.status == RowStatus::Skipped {
-                    format!("跳过已有输出：{error}")
+                if skipped {
+                    self.progress_skipped += 1;
                 } else {
-                    format!("处理失败：{error}")
-                };
+                    self.progress_failed += 1;
+                }
+                log::error!("file failed: {error}");
+                let summary = summarize_error(&error, BOTTOM_REASON_CHARS);
+                if skipped {
+                    self.last_status = format!("跳过已有输出：{summary}");
+                } else {
+                    self.last_status = format!("处理失败：{summary}");
+                    self.last_failure = Some(FailureInfo { file_name, error });
+                }
             }
             JobEvent::Cancelled { .. } => {
+                let source = row.source.display().to_string();
                 row.status = RowStatus::Cancelled;
                 self.progress_done += 1;
+                self.progress_cancelled += 1;
+                log::info!("cancelled {source}");
             }
         }
     }
@@ -456,6 +639,7 @@ impl AppState {
             return;
         }
         let Some(tools) = self.tools.clone() else {
+            log::debug!("scan requested before MKVToolNix was found");
             for row in &mut self.rows {
                 if row.metadata.is_none() {
                     row.status = RowStatus::NeedsTools;
@@ -474,6 +658,7 @@ impl AppState {
         if pending.is_empty() {
             return;
         }
+        log::debug!("scanning {} file(s)", pending.len());
         for (index, _, _) in &pending {
             if let Some(row) = self.rows.get_mut(*index) {
                 row.status = RowStatus::Scanning;
@@ -486,7 +671,7 @@ impl AppState {
         self.scan_rx = Some(receiver);
         std::thread::spawn(move || {
             for (index, scan_token, path) in pending {
-                let result = scan_file(&tools, &path).map_err(|error| error.to_string());
+                let result = scan_file(&tools, &path, None).map_err(|error| error.to_string());
                 if sender
                     .send(ScanEvent {
                         index,
@@ -515,6 +700,7 @@ impl AppState {
             token = token.wrapping_add(1);
         }
         self.next_scan_token = token;
+        self.last_failure = None;
         self.start_scan();
     }
 
@@ -603,7 +789,7 @@ impl AppState {
                         draw_track_combo(ui, index, "zh", row, true);
                         draw_track_combo(ui, index, "en", row, false);
                         let status = ui.label(
-                            egui::RichText::new(row.status.label())
+                            egui::RichText::new(row.status_text())
                                 .color(row.status.color())
                                 .strong(),
                         );
@@ -659,6 +845,14 @@ impl AppState {
                 ui.separator();
                 ui.label(&self.tool_status);
                 ui.label(format!("配置文件：{}", self.config_path.display()));
+                if let Some(log_path) = crate::logging::path() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("日志文件：{}", log_path.display()));
+                        if ui.button("打开日志").clicked() {
+                            crate::logging::open_log();
+                        }
+                    });
+                }
             });
         self.show_tool_settings = open && !close_after_save;
     }
@@ -667,7 +861,7 @@ impl AppState {
 impl eframe::App for AppState {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
-        if self.is_busy() || self.running {
+        if self.is_busy() || self.tool_discovery.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -683,7 +877,14 @@ impl eframe::App for AppState {
                 .collect::<Vec<_>>()
         });
         if !dropped.is_empty() {
-            self.add_paths(&dropped);
+            if self.is_busy() {
+                log::warn!(
+                    "ignoring {} dropped path(s) while a batch or scan is running",
+                    dropped.len()
+                );
+            } else {
+                self.add_paths(&dropped);
+            }
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -697,7 +898,35 @@ impl eframe::App for AppState {
                         .text(format!("{} / {}", self.progress_done, self.progress_total)),
                 );
             }
-            ui.label(&self.last_status);
+            ui.horizontal(|ui| {
+                ui.label(&self.last_status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::logging::path().is_some()
+                        && ui
+                            .small_button("打开日志")
+                            .on_hover_text("查看完整错误信息和命令输出")
+                            .clicked()
+                    {
+                        crate::logging::open_log();
+                    }
+                });
+            });
+            if let Some(failure) = &self.last_failure {
+                let text = format!(
+                    "最近失败：{}：{}",
+                    failure.file_name,
+                    summarize_error(&failure.error, BOTTOM_REASON_CHARS)
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .color(RowStatus::Failed.color())
+                            .small(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(failure.error.as_str());
+            }
         });
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw_files(ui);
@@ -713,6 +942,7 @@ fn draw_track_combo(ui: &mut egui::Ui, index: usize, kind: &str, row: &mut FileR
         &mut row.english_id
     };
     let previous = *selected;
+    let enabled = !matches!(&row.status, RowStatus::Processing);
     let label = selected
         .and_then(|id| {
             row.track_options
@@ -721,16 +951,18 @@ fn draw_track_combo(ui: &mut egui::Ui, index: usize, kind: &str, row: &mut FileR
                 .map(|track| track.label.as_str())
         })
         .unwrap_or("请选择");
-    egui::ComboBox::from_id_salt((kind, index))
-        .selected_text(label)
-        .width(220.0)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "请选择");
-            for track in &row.track_options {
-                ui.selectable_value(selected, Some(track.id), &track.label);
-            }
-        });
-    if *selected != previous {
+    let _ = ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt((kind, index))
+            .selected_text(label)
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, None, "请选择");
+                for track in &row.track_options {
+                    ui.selectable_value(selected, Some(track.id), &track.label);
+                }
+            });
+    });
+    if enabled && *selected != previous {
         row.update_manual_selection();
     }
 }
@@ -749,16 +981,73 @@ fn track_option(track: &MkvTrack) -> TrackOption {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn is_existing_output_error(error: &str) -> bool {
+    error.contains("output already exists")
+}
+
+/// Turns a multi-line `anyhow` chain into one compact line for the table and
+/// status bar. The full text is still available in the tooltip and log file.
+fn summarize_error(error: &str, max_chars: usize) -> String {
+    let line = error
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("未知错误");
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return "未知错误".to_owned();
+    }
+    let mut summary = String::new();
+    for (index, character) in line.chars().enumerate() {
+        if index >= max_chars {
+            summary.push('…');
+            break;
+        }
+        summary.push(character);
+    }
+    summary
+}
+
 fn normalized_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+    // Do not call canonicalize() here: on Windows it returns `\\?\` paths and
+    // on SMB/NAS it performs network round-trips while the UI thread is adding
+    // files. std::path::absolute is purely lexical, and Windows paths compare
+    // case-insensitively.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    #[cfg(windows)]
+    let absolute = PathBuf::from(absolute.as_os_str().to_string_lossy().to_lowercase());
+    absolute
 }
 
 fn is_mkv(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("mkv"))
+    path.is_file() && has_mkv_extension(path)
+}
+
+fn has_mkv_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mkv"))
+}
+
+fn is_mkv_entry(entry: &std::fs::DirEntry) -> bool {
+    let path = entry.path();
+    if !has_mkv_extension(&path) {
+        return false;
+    }
+    // Use the type from the directory enumeration when possible. On SMB this
+    // avoids one extra network metadata round-trip per entry.
+    match entry.file_type() {
+        Ok(file_type) if file_type.is_symlink() => path.is_file(),
+        Ok(file_type) => file_type.is_file(),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -845,10 +1134,74 @@ mod tests {
         state.apply_job_event(JobEvent::Failed {
             index: 0,
             source: movie,
-            error: "output already exists: Movie.zh-en.srt".to_owned(),
+            error: "output already exists: Movie.chs.srt".to_owned(),
         });
 
         assert_eq!(state.rows[0].status, RowStatus::Skipped);
+        assert_eq!(state.rows[0].status_text(), "跳过：输出文件已存在");
+        assert_eq!(state.progress_skipped, 1);
+        assert!(state.last_failure.is_none());
+    }
+
+    #[test]
+    fn failed_job_shows_reason_and_keeps_it_after_later_success() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let failed_movie = directory.path().join("Failed.mkv");
+        let finished_movie = directory.path().join("Finished.mkv");
+        let mut state = state_in(directory.path());
+        state
+            .rows
+            .push(FileRow::new(failed_movie.clone(), RowStatus::Processing, 1));
+        state.rows.push(FileRow::new(
+            finished_movie.clone(),
+            RowStatus::Processing,
+            2,
+        ));
+        state.job_row_indices = vec![0, 1];
+
+        state.apply_job_event(JobEvent::Failed {
+            index: 0,
+            source: failed_movie,
+            error: "mkvextract failed with exit code 2: cannot open file".to_owned(),
+        });
+
+        assert!(state.rows[0].status_text().starts_with("失败：mkvextract"));
+        assert!(state.last_status.contains("处理失败"));
+        assert_eq!(state.progress_failed, 1);
+        let failure = state.last_failure.as_ref().expect("remembered failure");
+        assert_eq!(failure.file_name, "Failed.mkv");
+
+        state.apply_job_event(JobEvent::Finished {
+            index: 1,
+            source: finished_movie.clone(),
+            report: crate::pipeline::ProcessReport {
+                output: directory.path().join("Finished.chs.srt"),
+                chinese_cues: 2,
+                english_cues: 2,
+            },
+        });
+
+        // The latest status message moves on, but the failure reason stays in
+        // the bottom bar until the next batch starts.
+        assert!(state.last_status.contains("已生成"));
+        assert_eq!(
+            state
+                .last_failure
+                .as_ref()
+                .expect("failure should stay visible")
+                .file_name,
+            "Failed.mkv"
+        );
+        assert_eq!(state.progress_failed, 1);
+    }
+
+    #[test]
+    fn error_summary_uses_first_line_and_truncates() {
+        assert_eq!(
+            summarize_error("first line\nsecond line", 100),
+            "first line"
+        );
+        assert_eq!(summarize_error("abcdef", 3), "abc…");
     }
 
     #[test]

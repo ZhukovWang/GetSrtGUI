@@ -1,5 +1,6 @@
 pub mod app;
 pub mod jobs;
+pub mod logging;
 pub mod metadata;
 pub mod output;
 pub mod pipeline;
