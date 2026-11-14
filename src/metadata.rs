@@ -109,7 +109,15 @@ pub fn suggest_tracks(metadata: &MkvMetadata) -> TrackSuggestion {
 pub fn is_supported_text_codec(codec: &str) -> bool {
     matches!(
         codec.to_ascii_uppercase().as_str(),
-        "S_TEXT/UTF8" | "S_TEXT/ASS" | "S_TEXT/SSA" | "SUBRIP/SRT" | "ASS" | "SSA"
+        "S_TEXT/UTF8"
+            | "S_TEXT/ASS"
+            | "S_TEXT/SSA"
+            | "S_TEXT/WEBVTT"
+            | "SUBRIP/SRT"
+            | "ASS"
+            | "SSA"
+            | "SUBSTATIONALPHA"
+            | "WEBVTT"
     )
 }
 
@@ -408,9 +416,22 @@ mod tests {
         assert!(is_supported_text_codec("S_TEXT/UTF8"));
         assert!(is_supported_text_codec("S_TEXT/ASS"));
         assert!(is_supported_text_codec("S_TEXT/SSA"));
+        assert!(is_supported_text_codec("S_TEXT/WEBVTT"));
         assert!(is_supported_text_codec("SubRip/SRT"));
         assert!(is_supported_text_codec("ASS"));
         assert!(is_supported_text_codec("SSA"));
+        assert!(is_supported_text_codec("SubStationAlpha"));
+        assert!(is_supported_text_codec("WebVTT"));
         assert!(!is_supported_text_codec("S_HDMV/PGS"));
+    }
+
+    #[test]
+    fn selects_webvtt_english_track() {
+        let metadata = parse(vec![subtitle(2, "WebVTT", Some("eng"), Some("en"), None)]);
+
+        let suggestion = suggest_tracks(&metadata);
+
+        assert_eq!(suggestion.english, Some(2));
+        assert_eq!(suggestion.chinese, None);
     }
 }

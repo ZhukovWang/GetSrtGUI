@@ -1,5 +1,4 @@
 /target/
 /config.json
-/get-srt-gui.log
-/get-srt-gui.log.old
+/logs/
 /.superpowers/

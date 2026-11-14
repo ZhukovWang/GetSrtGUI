@@ -2,7 +2,9 @@
 
 use crate::app::AppState;
 use crate::logging;
-use crate::settings::{MetadataConfig, OutputMode};
+use crate::settings::{
+    MAX_BATCH_CHARS, MAX_BATCH_CUES, MAX_OUTPUT_TOKENS, MetadataConfig, OutputMode,
+};
 use crate::ui::{FileEntry, MainWindow};
 use anyhow::Result;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -94,6 +96,15 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
         let weak = ui.as_weak();
         ui.on_clear_files(move || {
             ctx.state.borrow_mut().clear_files();
+            refresh_weak(&weak, &ctx);
+        });
+    }
+
+    {
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        ui.on_remove_file(move |index| {
+            ctx.state.borrow_mut().remove_file(index.max(0) as usize);
             refresh_weak(&weak, &ctx);
         });
     }
@@ -544,7 +555,7 @@ fn sync_model(ctx: &UiState, state: &AppState) {
         ctx.signatures.borrow_mut().pop();
     }
     for (index, row) in rows.iter().enumerate() {
-        let signature = row_signature(row);
+        let signature = row_signature(row, index);
         let signatures = ctx.signatures.borrow();
         if index >= ctx.model.row_count() {
             drop(signatures);
@@ -558,9 +569,9 @@ fn sync_model(ctx: &UiState, state: &AppState) {
     }
 }
 
-fn row_signature(row: &crate::app::FileRow) -> String {
+fn row_signature(row: &crate::app::FileRow, index: usize) -> String {
     format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{}",
+        "{index}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{}",
         row.source.display(),
         row.ai_translate,
         row.notes,
@@ -653,7 +664,10 @@ fn populate_translation(ui: &MainWindow, state: &AppState) {
     ui.set_settings_tmdb_key(state.metadata_input.tmdb_api_key.clone().into());
     ui.set_settings_tmdb_key_env(state.metadata_input.tmdb_api_key_env.clone().into());
     ui.set_settings_batch(input.batch_cues as i32);
+    ui.set_settings_batch_chars(input.batch_chars as i32);
     ui.set_settings_context(input.context_cues as i32);
+    ui.set_settings_concurrency(input.concurrency as i32);
+    ui.set_settings_file_concurrency(input.file_concurrency as i32);
     ui.set_settings_timeout(input.timeout_seconds as i32);
     ui.set_settings_retries(input.max_retries as i32);
     ui.set_settings_max_tokens(input.max_output_tokens as i32);
@@ -722,11 +736,14 @@ fn apply_translation_ui(ui: &MainWindow, state: &mut AppState) {
         2 => OutputMode::ChineseOnly,
         _ => OutputMode::BilingualSameCue,
     };
-    input.batch_cues = (ui.get_settings_batch().max(1) as usize).min(200);
+    input.batch_cues = (ui.get_settings_batch().max(1) as usize).min(MAX_BATCH_CUES);
+    input.batch_chars = (ui.get_settings_batch_chars().max(500) as usize).min(MAX_BATCH_CHARS);
     input.context_cues = (ui.get_settings_context().max(0) as usize).min(20);
+    input.concurrency = (ui.get_settings_concurrency().max(1) as usize).min(8);
+    input.file_concurrency = (ui.get_settings_file_concurrency().max(1) as usize).min(8);
     input.timeout_seconds = (ui.get_settings_timeout().max(10) as u64).min(600);
     input.max_retries = (ui.get_settings_retries().max(0) as u32).min(10);
-    input.max_output_tokens = (ui.get_settings_max_tokens().max(512) as u32).min(32_768);
+    input.max_output_tokens = (ui.get_settings_max_tokens().max(512) as u32).min(MAX_OUTPUT_TOKENS);
     input.temperature = ui
         .get_settings_temperature()
         .to_string()

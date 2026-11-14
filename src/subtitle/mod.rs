@@ -1,6 +1,7 @@
 pub mod ass;
 pub mod merge;
 pub mod srt;
+pub mod webvtt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cue {

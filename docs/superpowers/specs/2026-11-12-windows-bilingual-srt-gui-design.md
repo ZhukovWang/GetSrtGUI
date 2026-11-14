@@ -164,6 +164,8 @@ Node.js 和前端构建链。对这个简单界面来说复杂度偏高，因此
 ## 支持的字幕类型
 
 - `S_TEXT/UTF8`：按 SRT 解析。
+- `S_TEXT/WEBVTT`：按 WebVTT cue 解析，跳过 `WEBVTT`、`NOTE`、`STYLE`、`REGION`
+  块，剥离行内标签后转换为 SRT。
 - `S_TEXT/ASS`、`S_TEXT/SSA`：按 ASS Dialogue 事件解析，剥离常见样式标签，
   转换为 SRT。
 - PGS、VobSub 等图形字幕：该文件标记失败，提示“图形字幕暂不支持”，不影响

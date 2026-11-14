@@ -7,6 +7,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const CONFIG_VERSION: u32 = 1;
+/// Upper bound for `max_output_tokens`. Some long-context providers advertise
+/// a 384K output budget; values above this are almost certainly a mistake.
+pub const MAX_OUTPUT_TOKENS: u32 = 384 * 1024;
+/// Batches larger than this are almost always an alignment problem rather than
+/// a context-window limitation.
+pub const MAX_BATCH_CUES: usize = 1_000;
+/// Upper bound for the source-text budget of one request. A full episode of
+/// subtitles is only a few thousand characters, so 500K chars already leaves
+/// plenty of room even for 1M-token context windows.
+pub const MAX_BATCH_CHARS: usize = 500_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,8 +132,14 @@ pub struct TranslationConfig {
     pub target_language: String,
     /// Maximum number of cues in one model request.
     pub batch_cues: usize,
+    /// Maximum number of source characters in one model request.
+    pub batch_chars: usize,
+    /// Number of files processed at the same time.
+    pub file_concurrency: usize,
     /// Number of previous translated cue pairs supplied as rolling context.
     pub context_cues: usize,
+    /// Number of batches translated concurrently. 1 keeps the old sequential order.
+    pub concurrency: usize,
     pub max_retries: u32,
     pub timeout_seconds: u64,
     pub max_output_tokens: u32,
@@ -149,10 +165,13 @@ impl Default for TranslationConfig {
             api_key_env: "DEEPSEEK_API_KEY".to_owned(),
             target_language: "简体中文".to_owned(),
             batch_cues: 30,
+            batch_chars: 4_000,
+            file_concurrency: 4,
             context_cues: 4,
+            concurrency: 3,
             max_retries: 3,
             timeout_seconds: 120,
-            max_output_tokens: 8_192,
+            max_output_tokens: 65_536,
             temperature: 0.3,
             polish: true,
             review: true,
@@ -252,11 +271,20 @@ impl TranslationConfig {
         if self.batch_cues == 0 {
             bail!("每批字幕条数必须大于 0");
         }
-        if self.batch_cues > 200 {
-            bail!("每批字幕条数不能超过 200");
+        if self.batch_cues > MAX_BATCH_CUES {
+            bail!("每批字幕条数不能超过 {MAX_BATCH_CUES}");
+        }
+        if !(500..=MAX_BATCH_CHARS).contains(&self.batch_chars) {
+            bail!("每批最大字符数必须在 500–{MAX_BATCH_CHARS} 之间");
+        }
+        if !(1..=8).contains(&self.file_concurrency) {
+            bail!("同时处理文件数必须在 1–8 之间");
         }
         if self.context_cues > 20 {
             bail!("上下文条数不能超过 20");
+        }
+        if !(1..=8).contains(&self.concurrency) {
+            bail!("并发请求数必须在 1–8 之间");
         }
         if self.max_retries > 10 {
             bail!("重试次数不能超过 10");
@@ -267,8 +295,8 @@ impl TranslationConfig {
         if self.max_output_tokens == 0 {
             bail!("最大输出 token 必须大于 0");
         }
-        if self.max_output_tokens > 32_768 {
-            bail!("最大输出 token 不能超过 32768");
+        if self.max_output_tokens > MAX_OUTPUT_TOKENS {
+            bail!("最大输出 token 不能超过 {MAX_OUTPUT_TOKENS}");
         }
         if !(0.0..=2.0).contains(&self.temperature) {
             bail!("temperature 必须在 0–2 之间");
@@ -302,7 +330,10 @@ impl fmt::Debug for TranslationConfig {
             .field("api_key_env", &self.api_key_env)
             .field("target_language", &self.target_language)
             .field("batch_cues", &self.batch_cues)
+            .field("batch_chars", &self.batch_chars)
+            .field("file_concurrency", &self.file_concurrency)
             .field("context_cues", &self.context_cues)
+            .field("concurrency", &self.concurrency)
             .field("max_retries", &self.max_retries)
             .field("timeout_seconds", &self.timeout_seconds)
             .field("max_output_tokens", &self.max_output_tokens)
@@ -698,6 +729,41 @@ mod tests {
             base_url: "https://example.com/v1".to_owned(),
             api_key_env: "DEEPSEEK_API_KEY".to_owned(),
             batch_cues: 0,
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            concurrency: 0,
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            batch_chars: 0,
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            max_output_tokens: MAX_OUTPUT_TOKENS,
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_ok());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            max_output_tokens: MAX_OUTPUT_TOKENS + 1,
+            ..TranslationConfig::default()
+        };
+        assert!(config.validate_connection_fields().is_err());
+
+        let config = TranslationConfig {
+            base_url: "https://example.com/v1".to_owned(),
+            file_concurrency: 0,
             ..TranslationConfig::default()
         };
         assert!(config.validate_connection_fields().is_err());

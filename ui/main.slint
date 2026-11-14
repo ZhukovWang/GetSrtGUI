@@ -38,15 +38,18 @@ global Columns {
     out property <length> ai: 56px;
     out property <length> notes: 46px;
     out property <length> status: 140px;
+    out property <length> remove: 44px;
     out property <length> gap: 8px;
 }
 
 component FileRow inherits Rectangle {
     in property <FileEntry> entry;
+    in property <bool> busy: false;
     callback ai-toggled(int, bool);
     callback notes-clicked(int);
     callback chinese-selected(int, int);
     callback english-selected(int, int);
+    callback remove-clicked(int);
 
     height: 42px;
     background: row-ta.has-hover ? Theme.hover : #00000000;
@@ -132,6 +135,17 @@ component FileRow inherits Rectangle {
                 text: root.entry.status;
             }
         }
+
+        Rectangle {
+            width: Columns.remove;
+            LinkButton {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                text: "移除";
+                enabled: !root.busy && !root.entry.locked;
+                clicked => { root.remove-clicked(root.entry.key); }
+            }
+        }
     }
 
     Rectangle {
@@ -184,10 +198,13 @@ export component MainWindow inherits Window {
     in-out property <string> settings-tmdb-key: "";
     in-out property <string> settings-tmdb-key-env: "TMDB_API_KEY";
     in-out property <int> settings-batch: 30;
+    in-out property <int> settings-batch-chars: 4000;
     in-out property <int> settings-context: 4;
+    in-out property <int> settings-concurrency: 3;
+    in-out property <int> settings-file-concurrency: 4;
     in-out property <int> settings-timeout: 120;
     in-out property <int> settings-retries: 3;
-    in-out property <int> settings-max-tokens: 8192;
+    in-out property <int> settings-max-tokens: 65536;
     in-out property <string> settings-temperature: "0.3";
     in-out property <bool> settings-glossary: true;
     in-out property <bool> settings-polish: true;
@@ -207,6 +224,7 @@ export component MainWindow inherits Window {
     callback add-files();
     callback choose-folder();
     callback clear-files();
+    callback remove-file(int);
     callback start-jobs();
     callback cancel-jobs();
     callback open-log();
@@ -459,6 +477,14 @@ export component MainWindow inherits Window {
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
                                 }
+                                Text {
+                                    width: Columns.remove;
+                                    text: "操作";
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
+                                }
                             }
                         }
 
@@ -494,10 +520,12 @@ export component MainWindow inherits Window {
                             for file in root.files : FileRow {
                                 width: parent.width;
                                 entry: file;
+                                busy: root.busy;
                                 ai-toggled(key, value) => { root.ai-toggled(key, value); }
                                 notes-clicked(key) => { root.notes-clicked(key); }
                                 chinese-selected(key, index) => { root.chinese-selected(key, index); }
                                 english-selected(key, index) => { root.english-selected(key, index); }
+                                remove-clicked(key) => { root.remove-file(key); }
                             }
                         }
                     }
@@ -862,13 +890,35 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
                                 Text { text: "每批字幕条数"; font-size: 11px; color: Theme.text-secondary; }
-                                SpinBox { minimum: 1; maximum: 200; value <=> root.settings-batch; }
+                                SpinBox { minimum: 1; maximum: 1000; step-size: 10; value <=> root.settings-batch; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
                                 Text { text: "上下文条数"; font-size: 11px; color: Theme.text-secondary; }
                                 SpinBox { minimum: 0; maximum: 20; value <=> root.settings-context; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "并发请求数"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 1; maximum: 8; value <=> root.settings-concurrency; }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "每批最大字符数"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 500; maximum: 500000; step-size: 1000; value <=> root.settings-batch-chars; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 5px;
+                                Text { text: "文件并发数"; font-size: 11px; color: Theme.text-secondary; }
+                                SpinBox { minimum: 1; maximum: 8; value <=> root.settings-file-concurrency; }
                             }
                         }
                         HorizontalLayout {
@@ -894,7 +944,7 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                                 spacing: 5px;
                                 Text { text: "最大输出 tokens"; font-size: 11px; color: Theme.text-secondary; }
-                                SpinBox { minimum: 512; maximum: 32768; step-size: 256; value <=> root.settings-max-tokens; }
+                                SpinBox { minimum: 512; maximum: 393216; step-size: 1024; value <=> root.settings-max-tokens; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
@@ -902,6 +952,19 @@ export component MainWindow inherits Window {
                                 Text { text: "temperature"; font-size: 11px; color: Theme.text-secondary; }
                                 LineEdit { text <=> root.settings-temperature; }
                             }
+                        }
+
+                        Text {
+                            text: "提取和翻译分两个队列并发执行；“文件并发数”同时决定两边的工作线程数。翻译 API 总并发约为“文件并发数 × 并发请求数”。";
+                            font-size: 10.5px;
+                            color: Theme.text-tertiary;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "模型上下文较大时可调高每批字幕条数/最大字符数，减少请求次数；译文会缓存到影片旁的 .chs.cache.json。";
+                            font-size: 10.5px;
+                            color: Theme.text-tertiary;
+                            wrap: word-wrap;
                         }
 
                         Divider { }

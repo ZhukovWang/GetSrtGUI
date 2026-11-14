@@ -10,8 +10,8 @@ endif
 
 DEBUG_BIN   := target/debug/get-srt-gui$(EXE)
 RELEASE_BIN := target/release/get-srt-gui$(EXE)
-RELEASE_LOG := target/release/get-srt-gui.log
-DEBUG_LOG   := target/debug/get-srt-gui.log
+RELEASE_LOG := target/release/logs
+DEBUG_LOG   := target/debug/logs
 
 .DEFAULT_GOAL := release
 .PHONY: all build release run run-debug test test-release lint fmt fmt-check check clean distclean rebuild info open-log open-debug-log help
@@ -75,20 +75,20 @@ info:
 	@rustc -Vv
 	@$(CARGO) -V
 	@echo "Release binary: $(RELEASE_BIN)"
-	@echo "Release log:    $(RELEASE_LOG)"
+	@echo "Release log dir: $(RELEASE_LOG)"
 
 ifeq ($(OS),Windows_NT)
 WIN_RELEASE_LOG := $(subst /,\,$(RELEASE_LOG))
 WIN_DEBUG_LOG   := $(subst /,\,$(DEBUG_LOG))
 open-log:
-	@powershell -NoProfile -Command "if (Test-Path '$(WIN_RELEASE_LOG)') { Start-Process notepad.exe -ArgumentList '$(WIN_RELEASE_LOG)' } else { Write-Host 'Log not found: $(WIN_RELEASE_LOG)' }"
+	@powershell -NoProfile -Command "$$log = Get-ChildItem '$(WIN_RELEASE_LOG)' -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($$log) { Start-Process notepad.exe -ArgumentList $$log.FullName } else { Write-Host 'Log not found in $(WIN_RELEASE_LOG)' }"
 open-debug-log:
-	@powershell -NoProfile -Command "if (Test-Path '$(WIN_DEBUG_LOG)') { Start-Process notepad.exe -ArgumentList '$(WIN_DEBUG_LOG)' } else { Write-Host 'Log not found: $(WIN_DEBUG_LOG)' }"
+	@powershell -NoProfile -Command "$$log = Get-ChildItem '$(WIN_DEBUG_LOG)' -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($$log) { Start-Process notepad.exe -ArgumentList $$log.FullName } else { Write-Host 'Log not found in $(WIN_DEBUG_LOG)' }"
 else
 open-log:
-	@test -f "$(RELEASE_LOG)" && xdg-open "$(RELEASE_LOG)" || echo "Log not found: $(RELEASE_LOG)"
+	@log=$$(ls -t "$(RELEASE_LOG)"/*.log 2>/dev/null | head -n 1); if [ -n "$$log" ]; then xdg-open "$$log"; else echo "Log not found in $(RELEASE_LOG)"; fi
 open-debug-log:
-	@test -f "$(DEBUG_LOG)" && xdg-open "$(DEBUG_LOG)" || echo "Log not found: $(DEBUG_LOG)"
+	@log=$$(ls -t "$(DEBUG_LOG)"/*.log 2>/dev/null | head -n 1); if [ -n "$$log" ]; then xdg-open "$$log"; else echo "Log not found in $(DEBUG_LOG)"; fi
 endif
 
 help:
@@ -108,5 +108,5 @@ help:
 	@echo "  distclean        Remove the whole target directory"
 	@echo "  rebuild          clean + release build"
 	@echo "  info             Show toolchain versions and paths"
-	@echo "  open-log         Open the release log in Notepad"
-	@echo "  open-debug-log   Open the debug log in Notepad"
+	@echo "  open-log         Open the newest release log"
+	@echo "  open-debug-log   Open the newest debug log"

@@ -76,6 +76,7 @@ pub struct HttpLlm {
     default_max_tokens: u32,
     default_temperature: f32,
     json_mode_supported: AtomicBool,
+    max_tokens_rejected: AtomicBool,
 }
 
 impl HttpLlm {
@@ -111,6 +112,7 @@ impl HttpLlm {
             default_max_tokens: config.max_output_tokens,
             default_temperature: config.temperature,
             json_mode_supported: AtomicBool::new(true),
+            max_tokens_rejected: AtomicBool::new(false),
         })
     }
 
@@ -276,7 +278,9 @@ impl Llm for HttpLlm {
         } else {
             self.default_temperature
         };
-        let mut max_tokens = if request.max_tokens == 0 {
+        let mut max_tokens = if self.max_tokens_rejected.load(Ordering::Relaxed) {
+            0
+        } else if request.max_tokens == 0 {
             self.default_max_tokens
         } else {
             request.max_tokens
@@ -322,6 +326,7 @@ impl Llm for HttpLlm {
                             request.operation
                         );
                         max_tokens = 0;
+                        self.max_tokens_rejected.store(true, Ordering::Relaxed);
                         continue;
                     }
                     if error.retryable && attempt < self.max_retries {
@@ -591,6 +596,88 @@ mod tests {
         assert_eq!(error.status, Some(401));
         assert!(!error.retryable);
         assert!(error.message.contains("invalid api key"));
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).expect("read request");
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&data[..position]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= position + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    #[test]
+    fn http_client_remembers_rejected_max_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("server address");
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let request = read_http_request(&mut stream);
+                if attempt == 0 {
+                    assert!(request.contains("\"max_tokens\""));
+                } else {
+                    assert!(!request.contains("\"max_tokens\""));
+                }
+                let (status, body) = if attempt == 0 {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"max_tokens is too large"}}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"{\"translations\":[\"你好\"]}"},"finish_reason":"stop"}]}"#,
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+            }
+        });
+
+        let config = TranslationConfig {
+            base_url: format!("http://{address}/v1"),
+            api_key: "test-key".to_owned(),
+            api_key_env: String::new(),
+            ..TranslationConfig::default()
+        };
+        let client = HttpLlm::new(&config).expect("client");
+        let request = || CompletionRequest {
+            system: "test",
+            user: "test",
+            operation: "test",
+            json_mode: true,
+            temperature: 0.0,
+            max_tokens: 100,
+            cancel: None,
+        };
+        let first = client.complete(request()).expect("first completion");
+        let second = client.complete(request()).expect("second completion");
+        server.join().expect("server thread");
+
+        assert!(first.contains("你好"));
+        assert!(second.contains("你好"));
     }
 
     #[test]

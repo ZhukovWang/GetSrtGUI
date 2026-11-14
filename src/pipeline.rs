@@ -2,9 +2,9 @@ use crate::llm::HttpLlm;
 use crate::metadata::{MkvMetadata, is_supported_text_codec, parse_metadata};
 use crate::output::{output_path, write_new_atomic};
 use crate::settings::{OutputMode, TranslationConfig};
-use crate::subtitle::{ass, merge, merge::combine_tracks, srt};
+use crate::subtitle::{ass, merge, merge::combine_tracks, srt, webvtt};
 use crate::tools::{Cancelled, ToolPaths, process_command, run_command};
-use crate::translate::{self, TranslationProgress};
+use crate::translate::{self, TranslationProgress, cache::TranslationCache};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs;
@@ -39,6 +39,17 @@ pub fn scan_file(
     )
 }
 
+/// Subtitle data extracted from one MKV, ready to be merged or translated.
+/// Preparing owns all cues, so the temporary extraction directory can be
+/// dropped before the job enters the translation queue.
+pub struct PreparedFile {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub english_cues: Vec<crate::subtitle::Cue>,
+    pub chinese_cues: Option<Vec<crate::subtitle::Cue>>,
+    pub notes: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn process_file(
     tools: &ToolPaths,
@@ -50,6 +61,31 @@ pub fn process_file(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(TranslationProgress),
 ) -> Result<ProcessReport> {
+    let prepared = prepare_file(
+        tools,
+        path,
+        chinese_id,
+        english_id,
+        translation,
+        notes,
+        cancel,
+    )?;
+    finish_file(prepared, translation, cancel, on_progress)
+}
+
+/// Extraction stage: scan the MKV, extract and parse the selected subtitle
+/// tracks, then hand the cues to either the merge path or the translation
+/// queue. No model request happens here.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_file(
+    tools: &ToolPaths,
+    path: &Path,
+    chinese_id: Option<u64>,
+    english_id: u64,
+    translation: Option<&TranslationConfig>,
+    notes: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<PreparedFile> {
     check_cancel(cancel)?;
     let target = output_path(path);
     if target.exists() {
@@ -57,7 +93,7 @@ pub fn process_file(
     }
 
     log::info!(
-        "processing {} (Chinese track {:?}, English track {english_id}, translation={})",
+        "extracting {} (Chinese track {:?}, English track {english_id}, translation={})",
         path.display(),
         chinese_id,
         translation.is_some_and(|config| config.enabled)
@@ -135,13 +171,45 @@ pub fn process_file(
         bail!("English subtitle track contains no cues");
     }
 
-    if let Some((chinese_path, chinese_track)) = chinese_path {
+    let chinese_cues = if let Some((chinese_path, chinese_track)) = chinese_path {
         let chinese_text = read_subtitle_text(&chinese_path, "Chinese")?;
-        let chinese_cues = parse_text_subtitle(&chinese_track.codec, &chinese_text)
+        let cues = parse_text_subtitle(&chinese_track.codec, &chinese_text)
             .context("parse Chinese subtitles")?;
-        if chinese_cues.is_empty() {
+        if cues.is_empty() {
             bail!("Chinese subtitle track contains no cues");
         }
+        Some(cues)
+    } else {
+        None
+    };
+
+    Ok(PreparedFile {
+        source: path.to_owned(),
+        target,
+        english_cues,
+        chinese_cues,
+        notes: notes.to_owned(),
+    })
+}
+
+/// Merge/write stage: either combine the existing Chinese track or translate
+/// the English cues and write the final SRT.
+pub fn finish_file(
+    prepared: PreparedFile,
+    translation: Option<&TranslationConfig>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(TranslationProgress),
+) -> Result<ProcessReport> {
+    let PreparedFile {
+        source,
+        target,
+        english_cues,
+        chinese_cues,
+        notes,
+    } = prepared;
+    check_cancel(cancel)?;
+
+    if let Some(chinese_cues) = chinese_cues {
         let combined = combine_tracks(&chinese_cues, &english_cues);
         check_cancel(cancel)?;
         let contents = srt::write(&combined.cues);
@@ -163,11 +231,13 @@ pub fn process_file(
 
     let translation = translation.context("translation configuration is missing")?;
     let client = HttpLlm::new(translation).map_err(anyhow::Error::from)?;
-    let outcome = translate::translate_english_cues(
+    let mut cache = TranslationCache::load_or_new(&source, &english_cues, translation, &notes);
+    let outcome = translate::translate_english_cues_with_cache(
         &client,
         &english_cues,
         translation,
-        notes,
+        &notes,
+        Some(&mut cache),
         cancel,
         on_progress,
     )
@@ -196,7 +266,7 @@ pub fn process_file(
     write_new_atomic(&target, &contents)?;
 
     for warning in &outcome.warnings {
-        log::warn!("{}: {warning}", path.display());
+        log::warn!("{}: {warning}", source.display());
     }
     log::info!(
         "wrote {}: {} English cues, {} translated cues, {} batches{}",
@@ -254,7 +324,8 @@ fn parse_mkvmerge_output(
 
 fn extraction_extension(codec: &str) -> &'static str {
     match codec.to_ascii_uppercase().as_str() {
-        "S_TEXT/ASS" | "S_TEXT/SSA" | "ASS" | "SSA" => "ass",
+        "S_TEXT/ASS" | "S_TEXT/SSA" | "SUBSTATIONALPHA" | "ASS" | "SSA" => "ass",
+        "S_TEXT/WEBVTT" | "WEBVTT" => "vtt",
         _ => "srt",
     }
 }
@@ -262,7 +333,8 @@ fn extraction_extension(codec: &str) -> &'static str {
 fn parse_text_subtitle(codec: &str, text: &str) -> Result<Vec<crate::subtitle::Cue>> {
     match codec.to_ascii_uppercase().as_str() {
         "S_TEXT/UTF8" | "SUBRIP/SRT" => srt::parse(text),
-        "S_TEXT/ASS" | "S_TEXT/SSA" | "ASS" | "SSA" => ass::parse(text),
+        "S_TEXT/ASS" | "S_TEXT/SSA" | "SUBSTATIONALPHA" | "ASS" | "SSA" => ass::parse(text),
+        "S_TEXT/WEBVTT" | "WEBVTT" => webvtt::parse(text),
         _ => bail!("unsupported text subtitle codec: {codec}"),
     }
 }
@@ -388,6 +460,20 @@ mod tests {
         .expect_err("must be cancelled");
 
         assert!(error.downcast_ref::<Cancelled>().is_some());
+    }
+
+    #[test]
+    fn maps_webvtt_to_vtt_extension_and_parser() {
+        assert_eq!(extraction_extension("WebVTT"), "vtt");
+        assert_eq!(extraction_extension("S_TEXT/WEBVTT"), "vtt");
+        assert_eq!(extraction_extension("SubStationAlpha"), "ass");
+
+        let cues =
+            parse_text_subtitle("WebVTT", "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n")
+                .expect("parse WebVTT");
+
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].lines, vec!["Hello".to_owned()]);
     }
 
     #[test]

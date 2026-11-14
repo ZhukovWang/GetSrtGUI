@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -218,6 +219,7 @@ pub struct AppState {
     tool_discovery: Option<Receiver<Option<ToolPaths>>>,
     job_rx: Option<Receiver<JobEvent>>,
     job_row_indices: Vec<usize>,
+    runtime_translation: Option<Arc<RwLock<TranslationConfig>>>,
     cancel: Option<Arc<AtomicBool>>,
     next_scan_token: u64,
 }
@@ -291,6 +293,7 @@ impl AppState {
             tool_discovery: None,
             job_rx: None,
             job_row_indices: Vec::new(),
+            runtime_translation: None,
             cancel: None,
             next_scan_token: 1,
         }
@@ -511,6 +514,46 @@ impl AppState {
         self.last_status = "已清空文件列表".to_owned();
     }
 
+    /// Removes one row. The UI passes its current list index; the queue is
+    /// stable only while no job or scan is running, so busy states are ignored.
+    pub fn remove_file(&mut self, row_index: usize) {
+        if self.is_busy() || row_index >= self.rows.len() {
+            return;
+        }
+        let row = self.rows.remove(row_index);
+        log::info!("removed {}", row.source.display());
+        if self
+            .notes_editor
+            .as_ref()
+            .is_some_and(|editor| editor.row_index == row_index)
+        {
+            self.notes_editor = None;
+        } else if let Some(editor) = self.notes_editor.as_mut()
+            && editor.row_index > row_index
+        {
+            editor.row_index -= 1;
+        }
+        match self.metadata_lookup_row {
+            Some(index) if index == row_index => {
+                self.metadata_lookup = None;
+                self.metadata_lookup_row = None;
+            }
+            Some(index) if index > row_index => {
+                self.metadata_lookup_row = Some(index - 1);
+            }
+            _ => {}
+        }
+        let name = file_name(&row.source);
+        if self
+            .last_failure
+            .as_ref()
+            .is_some_and(|failure| failure.file_name == name)
+        {
+            self.last_failure = None;
+        }
+        self.last_status = format!("已移除 {name}");
+    }
+
     pub fn select_chinese_track(&mut self, row_index: usize, option_index: usize) {
         let translation_enabled = self.config.translation.enabled;
         let Some(row) = self.rows.get_mut(row_index) else {
@@ -729,16 +772,16 @@ impl AppState {
                 row.error = Some("缺少中文字幕，且未勾选 AI 翻译".to_owned());
                 continue;
             }
-            let (chinese_id, translation) = if row.ai_translate {
-                (None, translation.clone())
+            let chinese_id = if row.ai_translate {
+                None
             } else {
-                (row.chinese_id, None)
+                row.chinese_id
             };
             requests.push(JobRequest {
                 source: row.source.clone(),
                 chinese_id,
                 english_id,
-                translation,
+                translate: row.ai_translate,
                 notes: row.notes.clone(),
             });
             row_indices.push(index);
@@ -752,13 +795,21 @@ impl AppState {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let runtime_translation = Arc::new(RwLock::new(self.config.translation.clone()));
         self.cancel = Some(cancel.clone());
+        self.runtime_translation = Some(runtime_translation.clone());
         self.job_row_indices = row_indices;
         log::info!(
             "starting job batch with {} file(s), translation={translation_enabled}",
             self.job_row_indices.len()
         );
-        self.job_rx = Some(spawn_jobs(tools, requests, cancel));
+        self.job_rx = Some(spawn_jobs(
+            tools,
+            requests,
+            cancel,
+            self.config.translation.file_concurrency,
+            runtime_translation,
+        ));
         self.running = true;
         self.progress_total = self.job_row_indices.len();
         self.progress_done = 0;
@@ -910,6 +961,7 @@ impl AppState {
         } else {
             self.running = false;
             self.cancel = None;
+            self.runtime_translation = None;
             log::info!(
                 "batch ended: {} of {} file(s) reached a terminal state",
                 self.progress_done,
@@ -938,6 +990,7 @@ impl AppState {
             | JobEvent::Progress { index, .. }
             | JobEvent::Finished { index, .. }
             | JobEvent::Failed { index, .. }
+            | JobEvent::Skipped { index, .. }
             | JobEvent::Cancelled { index, .. } => *index,
         };
         let Some(&row_index) = self.job_row_indices.get(index) else {
@@ -999,6 +1052,16 @@ impl AppState {
                     self.last_status = format!("处理失败：{summary}");
                     self.last_failure = Some(FailureInfo { file_name, error });
                 }
+            }
+            JobEvent::Skipped { reason, .. } => {
+                row.status = RowStatus::Skipped;
+                row.error = Some(reason.clone());
+                row.progress_note = None;
+                let file_name = file_name(&row.source);
+                self.progress_done += 1;
+                self.progress_skipped += 1;
+                log::info!("skipped {file_name}: {reason}");
+                self.last_status = format!("跳过 {file_name}：{reason}");
             }
             JobEvent::Cancelled { .. } => {
                 let source = row.source.display().to_string();
@@ -1205,9 +1268,7 @@ impl AppState {
     }
 
     pub fn save_translation_settings(&mut self) -> Result<()> {
-        if self.running {
-            bail!("正在处理文件，暂时不能修改翻译设置");
-        }
+        let was_running = self.running;
         self.translation_input.validate_connection_fields()?;
         if self.translation_input.enabled
             && !self.translation_input.has_api_key()
@@ -1227,6 +1288,9 @@ impl AppState {
         next.secret_warnings.clear();
         save_to(&self.config_path, &next)?;
         self.config = next;
+        if let Some(runtime) = &self.runtime_translation {
+            *runtime.write().expect("translation config lock") = self.config.translation.clone();
+        }
         self.translation_status = if self.config.translation.enabled {
             if !self.config.translation.has_api_key()
                 && !self.config.translation.is_local_provider()
@@ -1251,7 +1315,11 @@ impl AppState {
         } else {
             "已保存；AI 翻译未启用".to_owned()
         };
-        self.last_status = "翻译设置已保存".to_owned();
+        self.last_status = if was_running {
+            "翻译设置已保存；尚未开始的文件将使用新设置".to_owned()
+        } else {
+            "翻译设置已保存".to_owned()
+        };
         self.refresh_row_statuses();
         log::info!("saved translation settings: {:?}", self.config.translation);
         Ok(())
@@ -1481,6 +1549,64 @@ mod tests {
 
         state.add_paths(std::slice::from_ref(&movie));
         state.add_paths(&[movie]);
+
+        assert_eq!(state.rows.len(), 1);
+    }
+
+    #[test]
+    fn removes_only_the_selected_row() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let first = directory.path().join("First.mkv");
+        let second = directory.path().join("Second.mkv");
+        let third = directory.path().join("Third.mkv");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(first, RowStatus::Ready, 1));
+        state.rows.push(FileRow::new(second, RowStatus::Ready, 2));
+        state
+            .rows
+            .push(FileRow::new(third.clone(), RowStatus::Ready, 3));
+
+        state.remove_file(1);
+
+        assert_eq!(state.rows.len(), 2);
+        assert_eq!(state.rows[0].scan_token, 1);
+        assert_eq!(state.rows[1].source, third);
+        assert!(state.last_status.contains("Second.mkv"));
+    }
+
+    #[test]
+    fn saves_translation_settings_while_running_and_updates_runtime() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.running = true;
+        state.translation_input.batch_cues = 55;
+        state.translation_input.base_url = "https://example.com/v1".to_owned();
+        state.translation_input.api_key_env = "DEEPSEEK_API_KEY".to_owned();
+        let runtime = Arc::new(RwLock::new(TranslationConfig::default()));
+        state.runtime_translation = Some(runtime.clone());
+
+        state
+            .save_translation_settings()
+            .expect("save while running");
+
+        assert!(state.running);
+        assert_eq!(state.config.translation.batch_cues, 55);
+        assert_eq!(runtime.read().expect("runtime config").batch_cues, 55);
+        assert!(state.last_status.contains("尚未开始"));
+    }
+
+    #[test]
+    fn remove_is_ignored_while_a_job_is_running() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Ready,
+            1,
+        ));
+        state.running = true;
+
+        state.remove_file(0);
 
         assert_eq!(state.rows.len(), 1);
     }
