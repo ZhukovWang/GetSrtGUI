@@ -89,6 +89,7 @@ pub fn prepare_file(
     check_cancel(cancel)?;
     let target = output_path(path);
     if target.exists() {
+        remove_translation_cache(path);
         bail!("output already exists: {}", target.display());
     }
 
@@ -214,6 +215,7 @@ pub fn finish_file(
         check_cancel(cancel)?;
         let contents = srt::write(&combined.cues);
         write_new_atomic(&target, &contents)?;
+        remove_translation_cache(&source);
         log::info!(
             "wrote {}: {} Chinese cues, {} English cues (existing track kept separate)",
             target.display(),
@@ -264,6 +266,9 @@ pub fn finish_file(
     check_cancel(cancel)?;
     let contents = srt::write(&cues);
     write_new_atomic(&target, &contents)?;
+    if let Err(error) = cache.discard() {
+        log::warn!("{error:#}");
+    }
 
     for warning in &outcome.warnings {
         log::warn!("{}: {warning}", source.display());
@@ -294,6 +299,20 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
         return Err(Cancelled.into());
     }
     Ok(())
+}
+
+/// Removes a stale translation cache left by an older run, for example when a
+/// Chinese track is now being merged instead of translating.
+fn remove_translation_cache(source: &Path) {
+    let path = crate::translate::cache::cache_path(source);
+    match fs::remove_file(&path) {
+        Ok(()) => log::info!("removed translation cache {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!(
+            "could not remove translation cache {}: {error}",
+            path.display()
+        ),
+    }
 }
 
 fn parse_mkvmerge_output(

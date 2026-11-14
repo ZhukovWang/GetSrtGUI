@@ -52,6 +52,11 @@ fn creates_separate_chinese_and_english_cues_from_real_mkv() {
     };
     let directory = tempfile::tempdir().expect("temporary directory");
     let mkv = create_fixture_mkv(&tools, directory.path());
+    fs::write(
+        get_srt_gui::translate::cache::cache_path(&mkv),
+        "stale cache",
+    )
+    .expect("stale cache fixture");
 
     let metadata = scan_file(&tools, &mkv, None).expect("scan fixture");
     let suggestion = suggest_tracks(&metadata);
@@ -80,6 +85,7 @@ fn creates_separate_chinese_and_english_cues_from_real_mkv() {
     assert_eq!(texts, vec!["你好", "Hello", "再见", "Goodbye"]);
     assert!(!output.contains("你好\nHello"));
     assert!(!output.contains("再见\nGoodbye"));
+    assert!(!get_srt_gui::translate::cache::cache_path(&mkv).exists());
 }
 
 #[test]
@@ -251,6 +257,7 @@ fn translates_english_only_mkv_into_same_cue_bilingual_srt() {
         .map(|cue| cue.lines.join("|"))
         .collect::<Vec<_>>();
     assert_eq!(texts, vec!["你好|Hello", "再见|Goodbye"]);
+    assert!(!get_srt_gui::translate::cache::cache_path(&mkv).exists());
 }
 
 fn create_english_only_mkv(tools: &ToolPaths, directory: &Path, name: &str) -> std::path::PathBuf {

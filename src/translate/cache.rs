@@ -162,6 +162,20 @@ impl TranslationCache {
         }
         Ok(())
     }
+    /// Removes the cache after the final SRT was written. Interrupted runs keep
+    /// their cache so they can resume; successful ones should not leave
+    /// sidecars next to the video.
+    pub fn discard(&self) -> Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => {
+                log::info!("removed translation cache {}", self.path.display());
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error)
+                .with_context(|| format!("remove translation cache {}", self.path.display())),
+        }
+    }
 }
 
 pub fn cache_path(source: &Path) -> PathBuf {
@@ -281,6 +295,21 @@ mod tests {
         let loaded = TranslationCache::load_or_new(&source, &[cue("Goodbye")], &config(), "");
 
         assert_eq!(loaded.lookup(0), None);
+    }
+
+    #[test]
+    fn discard_removes_saved_cache_and_is_idempotent() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("movie.mkv");
+        let cues = vec![cue("Hello")];
+        let mut cache = TranslationCache::load_or_new(&source, &cues, &config(), "");
+        cache.store(0, "Hello", "你好");
+        cache.save().expect("save cache");
+        assert!(cache_path(&source).exists());
+
+        cache.discard().expect("discard cache");
+        assert!(!cache_path(&source).exists());
+        cache.discard().expect("discard is idempotent");
     }
 
     #[test]
