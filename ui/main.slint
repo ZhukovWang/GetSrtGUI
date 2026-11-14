@@ -33,8 +33,8 @@ export struct FileEntry {
 }
 
 global Columns {
-    out property <length> chinese: 170px;
-    out property <length> english: 164px;
+    out property <length> chinese: 236px;
+    out property <length> english: 226px;
     out property <length> ai: 56px;
     out property <length> notes: 46px;
     out property <length> status: 140px;
@@ -170,8 +170,6 @@ export component MainWindow inherits Window {
     in property <bool> busy: false;
     in property <bool> running: false;
     in property <bool> tools-ready: true;
-    in property <bool> translation-enabled: true;
-    in-out property <bool> all-ai: false;
     in property <string> status-text: "";
     in property <string> failure-text: "";
     in property <float> progress: 0;
@@ -230,7 +228,6 @@ export component MainWindow inherits Window {
     callback open-log();
     callback open-tool-settings();
     callback open-translation-settings();
-    callback toggle-all-ai(bool);
     callback ai-toggled(int, bool);
     callback notes-clicked(int);
     callback chinese-selected(int, int);
@@ -341,18 +338,6 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle { horizontal-stretch: 1; }
-
-                    Text {
-                        text: "全部 AI";
-                        font-size: 11.5px;
-                        color: Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
-                    all-ai-switch := Switch {
-                        checked <=> root.all-ai;
-                        enabled: root.translation-enabled && !root.busy;
-                        toggled => { root.toggle-all-ai(all-ai-switch.checked); }
-                    }
 
                     Button {
                         width: root.running ? 72px : 96px;

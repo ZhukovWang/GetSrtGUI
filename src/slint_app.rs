@@ -150,15 +150,6 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
     {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
-        ui.on_toggle_all_ai(move |value| {
-            ctx.state.borrow_mut().set_all_ai(value);
-            refresh_weak(&weak, &ctx);
-        });
-    }
-
-    {
-        let ctx = ctx.clone();
-        let weak = ui.as_weak();
         ui.on_ai_toggled(move |index, value| {
             ctx.state
                 .borrow_mut()
@@ -287,6 +278,12 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
         let weak = ui.as_weak();
         ui.on_provider_changed(move |index| {
             let Some(ui) = weak.upgrade() else { return };
+            // Slint also updates current-index when the dialog is populated;
+            // only user-driven changes while the dialog is open should reset
+            // the connection fields.
+            if !ctx.translation_open.get() {
+                return;
+            }
             let provider = match index {
                 0 => "deepseek",
                 1 => "openai",
@@ -295,8 +292,9 @@ fn register_callbacks(ui: &MainWindow, ctx: &Rc<UiState>) {
             };
             {
                 let mut state = ctx.state.borrow_mut();
-                state.translation_input.provider = provider.to_owned();
-                state.translation_input.apply_provider_preset(provider);
+                if state.translation_input.provider != provider {
+                    state.translation_input.apply_provider_preset(provider);
+                }
                 let input = state.translation_input.clone();
                 drop(state);
                 ui.set_settings_base_url(input.base_url.into());
@@ -479,8 +477,6 @@ fn refresh(ui: &MainWindow, ctx: &UiState) {
     ui.set_busy(state.is_busy());
     ui.set_running(state.running);
     ui.set_tools_ready(state.tools.is_some());
-    ui.set_translation_enabled(state.config.translation.enabled);
-    ui.set_all_ai(!state.rows.is_empty() && state.rows.iter().all(|row| row.ai_translate));
     ui.set_status_text(state.last_status.clone().into());
     ui.set_failure_text(
         state

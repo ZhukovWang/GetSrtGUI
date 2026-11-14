@@ -187,6 +187,9 @@ impl TranslationConfig {
     /// replaced because choosing a preset is an explicit action.
     pub fn apply_provider_preset(&mut self, provider: &str) {
         self.provider = provider.to_owned();
+        // A key belongs to one provider; never carry it across a preset switch,
+        // otherwise it could be sent to a different endpoint by accident.
+        self.api_key.clear();
         match provider {
             "deepseek" => {
                 self.base_url = "https://api.deepseek.com/v1".to_owned();
@@ -202,7 +205,6 @@ impl TranslationConfig {
                 self.base_url = "http://localhost:11434/v1".to_owned();
                 self.model = "qwen2.5:14b".to_owned();
                 self.api_key_env = String::new();
-                self.api_key.clear();
             }
             _ => {}
         }
@@ -779,5 +781,18 @@ mod tests {
         assert_eq!(config.base_url, "http://localhost:11434/v1");
         assert!(config.api_key_env.is_empty());
         assert!(config.is_local_provider());
+    }
+
+    #[test]
+    fn switching_provider_clears_the_previous_api_key() {
+        let mut config = TranslationConfig {
+            api_key: "deepseek-key".to_owned(),
+            ..TranslationConfig::default()
+        };
+
+        config.apply_provider_preset("openai");
+
+        assert_eq!(config.provider, "openai");
+        assert!(config.api_key.is_empty());
     }
 }

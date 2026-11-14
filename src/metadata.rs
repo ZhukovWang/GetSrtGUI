@@ -38,6 +38,9 @@ pub struct TrackSuggestion {
     pub english: Option<u64>,
     pub needs_confirmation: bool,
     pub warnings: Vec<String>,
+    /// Tracks whose language/name matching was ambiguous or below the
+    /// confidence threshold. The UI marks these with an exclamation mark.
+    pub uncertain_tracks: Vec<u64>,
 }
 
 pub fn parse_metadata(bytes: &[u8]) -> Result<MkvMetadata> {
@@ -89,6 +92,10 @@ pub fn suggest_tracks(metadata: &MkvMetadata) -> TrackSuggestion {
         warnings.push("未找到英文文本字幕轨道".to_owned());
     }
 
+    let mut uncertain_tracks = Vec::new();
+    mark_uncertain(&chinese_candidates, &mut uncertain_tracks);
+    mark_uncertain(&english_candidates, &mut uncertain_tracks);
+
     let ambiguous = is_ambiguous(&chinese_candidates) || is_ambiguous(&english_candidates);
     TrackSuggestion {
         chinese,
@@ -103,6 +110,7 @@ pub fn suggest_tracks(metadata: &MkvMetadata) -> TrackSuggestion {
                 .first()
                 .is_some_and(|candidate| candidate.score < 4),
         warnings,
+        uncertain_tracks,
     }
 }
 
@@ -156,11 +164,45 @@ fn is_ambiguous(candidates: &[Candidate]) -> bool {
     )
 }
 
+fn mark_uncertain(candidates: &[Candidate], uncertain: &mut Vec<u64>) {
+    let Some(first) = candidates.first() else {
+        return;
+    };
+    let tied_at_top = candidates
+        .get(1)
+        .is_some_and(|second| second.score == first.score);
+    if tied_at_top {
+        for candidate in candidates
+            .iter()
+            .take_while(|candidate| candidate.score == first.score)
+        {
+            if !uncertain.contains(&candidate.id) {
+                uncertain.push(candidate.id);
+            }
+        }
+    } else if first.score < 4 && !uncertain.contains(&first.id) {
+        uncertain.push(first.id);
+    }
+}
+
+fn language_matches(language: &str, tag: &str) -> bool {
+    language == tag
+        || language
+            .strip_prefix(tag)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn language_any(languages: &[String], tags: &[&str]) -> bool {
+    languages
+        .iter()
+        .any(|language| tags.iter().any(|tag| language_matches(language, tag)))
+}
+
 fn chinese_score(track: &MkvTrack) -> Option<i32> {
     let languages = language_values(track);
     let name = normalized_name(track);
 
-    if languages.iter().any(|language| language == "zh-hant")
+    if language_any(&languages, &["zh-hant", "zh-tw", "zh-hk", "zh-mo"])
         || name.contains('繁')
         || name.contains("traditional")
         || has_ascii_token(&name, "cht")
@@ -170,15 +212,9 @@ fn chinese_score(track: &MkvTrack) -> Option<i32> {
     }
 
     let mut score = 0;
-    if languages
-        .iter()
-        .any(|language| matches!(language.as_str(), "zh-hans" | "zh-cn" | "zh-sg"))
-    {
+    if language_any(&languages, &["zh-hans", "zh-cn", "zh-sg"]) {
         score += 4;
-    } else if languages
-        .iter()
-        .any(|language| language == "zh" || language == "chi" || language == "zho")
-    {
+    } else if language_any(&languages, &["zh", "chi", "zho"]) {
         score += 2;
     }
 
@@ -205,10 +241,7 @@ fn english_score(track: &MkvTrack) -> Option<i32> {
     let name = normalized_name(track);
     let mut score = 0;
 
-    if languages
-        .iter()
-        .any(|language| language == "en" || language == "eng")
-    {
+    if language_any(&languages, &["en", "eng"]) {
         score += 4;
     }
     if name.contains("english") || name.contains('英') {
@@ -234,7 +267,7 @@ fn language_values(track: &MkvTrack) -> Vec<String> {
     .into_iter()
     .flatten()
     .map(str::trim)
-    .map(str::to_lowercase)
+    .map(|language| language.to_lowercase().replace('_', "-"))
     .collect()
 }
 
@@ -433,5 +466,49 @@ mod tests {
 
         assert_eq!(suggestion.english, Some(2));
         assert_eq!(suggestion.chinese, None);
+    }
+
+    #[test]
+    fn recognizes_bcp47_language_tags() {
+        let metadata = parse(vec![
+            subtitle(2, "S_TEXT/UTF8", None, Some("zh-Hans-CN"), None),
+            subtitle(5, "S_TEXT/UTF8", None, Some("en-US"), None),
+        ]);
+
+        let suggestion = suggest_tracks(&metadata);
+
+        assert_eq!(suggestion.chinese, Some(2));
+        assert_eq!(suggestion.english, Some(5));
+        assert!(!suggestion.needs_confirmation);
+        assert!(suggestion.uncertain_tracks.is_empty());
+    }
+
+    #[test]
+    fn treats_regional_traditional_chinese_tags_as_traditional() {
+        let metadata = parse(vec![
+            subtitle(4, "S_TEXT/UTF8", Some("zh"), Some("zh-TW"), None),
+            subtitle(5, "S_TEXT/UTF8", Some("en"), Some("en"), None),
+        ]);
+
+        let suggestion = suggest_tracks(&metadata);
+
+        assert_eq!(suggestion.chinese, None);
+        assert!(suggestion.needs_confirmation);
+    }
+
+    #[test]
+    fn marks_tied_or_low_confidence_candidates_as_uncertain() {
+        let metadata = parse(vec![
+            subtitle(2, "S_TEXT/UTF8", None, Some("zh-Hans"), None),
+            subtitle(3, "S_TEXT/UTF8", None, Some("zh-Hans"), None),
+            subtitle(5, "S_TEXT/UTF8", Some("en"), None, None),
+        ]);
+
+        let suggestion = suggest_tracks(&metadata);
+
+        assert_eq!(suggestion.chinese, Some(2));
+        assert_eq!(suggestion.english, Some(5));
+        assert!(suggestion.needs_confirmation);
+        assert_eq!(suggestion.uncertain_tracks, vec![2, 3]);
     }
 }

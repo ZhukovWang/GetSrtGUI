@@ -2,3 +2,8 @@
 /config.json
 /logs/
 /.superpowers/
+/docs/
+/examples/
+/get-srt.sh
+/assets/make_icon.py
+/assets/get-srt-gui-64.rgba

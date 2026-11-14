@@ -190,7 +190,7 @@ fn fingerprint(config: &TranslationConfig, notes: &str) -> String {
     hasher.write_str(config.base_url.trim());
     hasher.write_str(config.model.trim());
     hasher.write_str(&config.target_language);
-    hasher.write_str(notes);
+    hasher.write_str(&super::truncate_text(notes, super::NOTES_MAX_CHARS));
     hasher.write(&[
         config.polish as u8,
         config.review as u8,
@@ -282,6 +282,23 @@ mod tests {
         let loaded = TranslationCache::load_or_new(&source, &cues, &config(), "changed notes");
 
         assert_eq!(loaded.lookup(0), None);
+    }
+
+    #[test]
+    fn notes_beyond_the_prompt_budget_do_not_invalidate_cache() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("movie.mkv");
+        let cues = vec![cue("Hello")];
+        let prefix = "x".repeat(super::super::NOTES_MAX_CHARS);
+        let first = format!("{prefix} first");
+        let second = format!("{prefix} second");
+        let mut cache = TranslationCache::load_or_new(&source, &cues, &config(), &first);
+        cache.store(0, "Hello", "你好");
+        cache.save().expect("save cache");
+
+        let loaded = TranslationCache::load_or_new(&source, &cues, &config(), &second);
+
+        assert_eq!(loaded.lookup(0), Some("你好"));
     }
 
     #[test]

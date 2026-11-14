@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ANALYSIS_MAX_CHARS: usize = 16_000;
 const MAX_CHINESE_LINE_CHARS: usize = 22;
 const MAX_CONCURRENCY: usize = 8;
+/// Notes longer than this are not sent to the model, so the translation cache
+/// fingerprint must use the same truncated text.
+pub(crate) const NOTES_MAX_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone)]
 pub struct SourceCue {
@@ -86,7 +89,7 @@ pub fn translate_english_cues_with_cache(
     on_progress: &mut dyn FnMut(TranslationProgress),
 ) -> Result<TranslationOutcome> {
     check_cancel(cancel)?;
-    let notes = truncate_text(notes, 4_000);
+    let notes = truncate_text(notes, NOTES_MAX_CHARS);
     let sources = cues
         .iter()
         .enumerate()
@@ -284,7 +287,7 @@ pub fn translate_english_cues_with_cache(
         warnings,
         stats: TranslationStats {
             cues: cues.len(),
-            translated_cues: translatable_indices.len(),
+            translated_cues: pending_indices.len(),
             batches: total_batches,
         },
     })
@@ -831,6 +834,7 @@ mod tests {
 
         assert_eq!(outcome.chinese, vec!["你好", "再见"]);
         assert_eq!(outcome.stats.batches, 1);
+        assert_eq!(outcome.stats.translated_cues, 1);
         assert_eq!(*llm.calls.lock().expect("calls"), 1);
     }
 
@@ -859,6 +863,7 @@ mod tests {
 
         assert_eq!(outcome.chinese, vec!["你好", "再见"]);
         assert_eq!(outcome.stats.batches, 0);
+        assert_eq!(outcome.stats.translated_cues, 0);
         assert_eq!(*llm.calls.lock().expect("calls"), 0);
     }
 

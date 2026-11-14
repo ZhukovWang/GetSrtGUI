@@ -103,7 +103,7 @@ impl FileRow {
         );
         self.track_options = subtitle_tracks(&metadata)
             .into_iter()
-            .map(track_option)
+            .map(|track| track_option(track, suggestion.uncertain_tracks.contains(&track.id)))
             .collect();
         self.chinese_id = suggestion.chinese;
         self.english_id = suggestion.english;
@@ -511,6 +511,11 @@ impl AppState {
         }
         self.rows.clear();
         self.last_failure = None;
+        self.progress_total = 0;
+        self.progress_done = 0;
+        self.progress_failed = 0;
+        self.progress_skipped = 0;
+        self.progress_cancelled = 0;
         self.last_status = "已清空文件列表".to_owned();
     }
 
@@ -600,19 +605,6 @@ impl AppState {
         }
         row.ai_translate = value;
         row.update_manual_selection(translation_enabled);
-    }
-
-    pub fn set_all_ai(&mut self, value: bool) {
-        let translation_enabled = self.config.translation.enabled;
-        for row in &mut self.rows {
-            if row.english_id.is_some() || !value {
-                if row.status == RowStatus::Processing {
-                    continue;
-                }
-                row.ai_translate = value;
-                row.update_manual_selection(translation_enabled);
-            }
-        }
     }
 
     pub fn open_notes_editor(&mut self, row_index: usize) {
@@ -1337,7 +1329,7 @@ impl AppState {
     }
 }
 
-fn track_option(track: &MkvTrack) -> TrackOption {
+fn track_option(track: &MkvTrack, uncertain: bool) -> TrackOption {
     let name = track.properties.track_name.as_deref().unwrap_or("未命名");
     let language = track
         .properties
@@ -1345,9 +1337,13 @@ fn track_option(track: &MkvTrack) -> TrackOption {
         .as_deref()
         .or(track.properties.language.as_deref())
         .unwrap_or("未知语言");
+    let marker = if uncertain { "！" } else { "" };
     TrackOption {
         id: track.id,
-        label: format!("#{} {} [{}] {}", track.id, name, language, track.codec),
+        label: format!(
+            "{marker}#{} {} [{}] {}",
+            track.id, name, language, track.codec
+        ),
     }
 }
 
@@ -1524,6 +1520,55 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_track_candidates_are_marked_with_an_exclamation_mark() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let metadata = crate::metadata::MkvMetadata {
+            tracks: vec![
+                crate::metadata::MkvTrack {
+                    id: 1,
+                    track_type: "subtitles".to_owned(),
+                    codec: "S_TEXT/UTF8".to_owned(),
+                    properties: crate::metadata::TrackProperties {
+                        language_ietf: Some("zh-Hans".to_owned()),
+                        ..Default::default()
+                    },
+                },
+                crate::metadata::MkvTrack {
+                    id: 2,
+                    track_type: "subtitles".to_owned(),
+                    codec: "S_TEXT/UTF8".to_owned(),
+                    properties: crate::metadata::TrackProperties {
+                        language_ietf: Some("zh-Hans".to_owned()),
+                        ..Default::default()
+                    },
+                },
+                crate::metadata::MkvTrack {
+                    id: 3,
+                    track_type: "subtitles".to_owned(),
+                    codec: "S_TEXT/UTF8".to_owned(),
+                    properties: crate::metadata::TrackProperties {
+                        language_ietf: Some("en".to_owned()),
+                        ..Default::default()
+                    },
+                },
+            ],
+        };
+        let mut row = FileRow::new(directory.path().join("Movie.mkv"), RowStatus::Ready, 1);
+
+        row.apply_metadata(metadata, false);
+
+        let marked = row
+            .track_options
+            .iter()
+            .filter(|track| track.label.starts_with('！'))
+            .map(|track| track.id)
+            .collect::<Vec<_>>();
+        assert_eq!(marked, vec![1, 2]);
+        assert_eq!(row.chinese_id, Some(1));
+        assert_eq!(row.english_id, Some(3));
+    }
+
+    #[test]
     fn adding_mkv_loads_sidecar_film_notes() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let movie = directory.path().join("Movie.mkv");
@@ -1609,6 +1654,31 @@ mod tests {
         state.remove_file(0);
 
         assert_eq!(state.rows.len(), 1);
+    }
+
+    #[test]
+    fn clear_files_resets_progress_counters() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Finished,
+            1,
+        ));
+        state.progress_total = 3;
+        state.progress_done = 2;
+        state.progress_failed = 1;
+        state.progress_skipped = 1;
+        state.progress_cancelled = 0;
+
+        state.clear_files();
+
+        assert!(state.rows.is_empty());
+        assert_eq!(state.progress_total, 0);
+        assert_eq!(state.progress_done, 0);
+        assert_eq!(state.progress_failed, 0);
+        assert_eq!(state.progress_skipped, 0);
+        assert_eq!(state.progress_cancelled, 0);
     }
 
     #[test]

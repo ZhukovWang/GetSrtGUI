@@ -1,5 +1,6 @@
-use crate::subtitle::Cue;
 use anyhow::{Context, Result, bail};
+
+use super::{Cue, split_blocks};
 
 pub fn parse(input: &str) -> Result<Vec<Cue>> {
     let normalized = input
@@ -8,18 +9,14 @@ pub fn parse(input: &str) -> Result<Vec<Cue>> {
         .replace('\r', "\n");
 
     let mut cues = Vec::new();
-    for block in normalized
-        .split("\n\n")
-        .filter(|block| !block.trim().is_empty())
-    {
-        let lines = block.lines().collect::<Vec<_>>();
+    for lines in split_blocks(&normalized) {
         if is_metadata_block(lines[0].trim_start()) {
             continue;
         }
         let timing_index = lines
             .iter()
             .position(|line| line.contains("-->"))
-            .with_context(|| format!("WebVTT cue has no timestamp line: {}", block.trim()))?;
+            .with_context(|| format!("WebVTT cue has no timestamp line: {}", lines.join("\n")))?;
         let (start_ms, end_ms) = parse_timing(lines[timing_index])?;
         if start_ms >= end_ms {
             bail!(
@@ -29,9 +26,9 @@ pub fn parse(input: &str) -> Result<Vec<Cue>> {
         }
 
         let text_lines = lines
-            .into_iter()
+            .iter()
             .skip(timing_index + 1)
-            .map(clean_text)
+            .map(|line| clean_text(line))
             .map(|line| line.trim().to_owned())
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>();
@@ -212,5 +209,16 @@ mod tests {
         let error = parse(input).expect_err("invalid timestamp must fail");
 
         assert!(error.to_string().contains("timestamp"));
+    }
+
+    #[test]
+    fn webvtt_parser_accepts_blank_lines_with_spaces_between_cues() {
+        let input = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n第一句\n \t\n00:00:03.000 --> 00:00:04.000\n第二句\n";
+
+        let cues = parse(input).expect("parse whitespace separators");
+
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].lines, vec!["第一句".to_owned()]);
+        assert_eq!(cues[1].lines, vec!["第二句".to_owned()]);
     }
 }
