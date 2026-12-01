@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
-slint = { version = "1.18", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-2"] }
 encoding_rs = "0.8"
 chrono = "0.4"
 keyring = "4.2"
@@ -21,7 +21,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [build-dependencies]
 embed-resource = "3"
-slint-build = "1.18"
+slint-build = "1.19"
 
 [dev-dependencies]
 png = "0.17"

@@ -121,6 +121,7 @@ make run
 
 - UI 上的“全部 AI”总开关已删除，没有 `all-ai` 属性、`toggle-all-ai` 回调和 `set_all_ai`。
 - 不要再引入 egui；当前 UI 是 Slint。
+- 不要把 Slint 降回 1.18：1.18 的文本输入在 Caps Lock 打开或非拉丁键盘布局下，`Ctrl+C/V/X/A` 会静默失效（上游 #4221）；1.19.1 已改为按小写字符匹配。
 - 不要重新把 `docs/`、`examples/`、`get-srt.sh`、`assets/make_icon.py`、`assets/get-srt-gui-64.rgba` 加入 Git；它们已在 `.gitignore` 中，但本地文件可以保留。
 - `assets/app.rc`、`assets/get-srt-gui-64.png`、`assets/get-srt-gui.ico` 是构建/运行需要的，仍应跟踪。
 
@@ -374,7 +375,7 @@ Morpheus = 墨菲斯
 
 ### 构建
 
-需要 Rust 1.95 或更新版本，界面使用 Slint 1.18。
+需要 Rust 1.95 或更新版本，界面使用 Slint 1.19。
 
 - **Windows**：需要 MSVC 工具链和 Visual Studio C++ Build Tools。
 - **macOS**：需要 Xcode Command Line Tools。

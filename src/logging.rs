@@ -113,10 +113,10 @@ pub fn install_panic_hook() {
 pub fn open_log() {
     #[cfg(windows)]
     {
-        if let Some(path) = path() {
-            if let Err(error) = std::process::Command::new("notepad.exe").arg(&path).spawn() {
-                log::warn!("could not open log file {}: {error}", path.display());
-            }
+        if let Some(path) = path()
+            && let Err(error) = std::process::Command::new("notepad.exe").arg(&path).spawn()
+        {
+            log::warn!("could not open log file {}: {error}", path.display());
         }
     }
     #[cfg(target_os = "macos")]
