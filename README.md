@@ -23,7 +23,13 @@
 ## 构建
 
 ```bash
-cargo build --release
+make release
 ```
 
-构建完成后运行 `target/release/get-srt-gui`。
+构建完成后，可执行文件位于 `dist/get-srt-gui`（Windows 为
+`dist/get-srt-gui.exe`）。也可以直接用 `cargo build --release`，产物在
+`target/release/`。
+
+`make release` 结束后会自动清理中间缓存（增量编译、示例、pdb、旧二进制），
+`target/` 不会持续膨胀；`make distclean` 可以彻底清空。构建默认关闭 debug info
+和增量编译以压缩体积，需要调试信息时用 `CARGO_PROFILE_DEV_DEBUG=2 make build`。

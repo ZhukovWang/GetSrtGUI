@@ -28,11 +28,22 @@ cargo build --release
 
 ```bash
 make check      # fmt-check + clippy + test
-make release
+make release    # 构建并复制到 dist/
 make run
+make prune      # 清中间缓存，保留当前构建
+make preview    # 按需编译并运行 Slint 预览示例
+make distclean  # 彻底清理，依赖升级后执行
 ```
 
 集成测试需要本机安装 MKVToolNix。没有安装时测试会打印 `SKIP` 并直接返回，因此“全绿”不代表真实 MKV 端到端路径一定被执行过。
+
+构建配置刻意保持精简：`[profile.dev]` / `[profile.test]` 使用 `debug = 0` 且关闭
+incremental，`[profile.release]` 会 strip 符号。构建型 make 目标结束后自动执行
+`prune`，删除 `target/*/incremental`、`target/*/examples`、`*.pdb` 和本项目旧
+hash 二进制；`make lint` / `make test` 只覆盖 lib/bins/tests，不编译
+`examples/slint_preview.rs`。依赖升级（例如 Slint 1.18 → 1.19）留下的旧版本
+依赖产物需要 `make distclean` 清除。需要完整调试信息时用
+`CARGO_PROFILE_DEV_DEBUG=2 make build`。
 
 ## 代码地图
 

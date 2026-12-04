@@ -25,3 +25,16 @@ slint-build = "1.19"
 
 [dev-dependencies]
 png = "0.17"
+
+# Keep local builds small: no debug info in dev/test artifacts, no incremental
+# cache, and strip the released executable.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = "symbols"
