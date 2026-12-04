@@ -1013,6 +1013,17 @@ impl AppState {
             self.running = false;
             self.cancel = None;
             self.runtime_translation = None;
+            for &row_index in &self.job_row_indices {
+                if let Some(row) = self.rows.get_mut(row_index)
+                    && row.status.is_active()
+                {
+                    row.status = RowStatus::Failed;
+                    row.error = Some("任务队列意外结束".to_owned());
+                    row.progress_note = None;
+                    self.progress_done += 1;
+                    self.progress_failed += 1;
+                }
+            }
             log::info!(
                 "batch ended: {} of {} file(s) reached a terminal state",
                 self.progress_done,
@@ -1960,5 +1971,29 @@ mod tests {
 
         assert!(!state.rows[0].ai_translate);
         assert!(state.rows[0].english_id.is_none());
+    }
+
+    #[test]
+    fn disconnected_queue_fails_active_rows_instead_of_leaving_them_locked() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Processing,
+            1,
+        ));
+        state.rows[0].set_stage(JobStage::Extracting, true);
+        state.job_row_indices = vec![0];
+        state.job_translate = vec![true];
+        state.running = true;
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        state.job_rx = Some(receiver);
+
+        state.handle_job_events();
+
+        assert_eq!(state.rows[0].status, RowStatus::Failed);
+        assert!(!state.rows[0].status.is_active());
+        assert_eq!(state.progress_failed, 1);
     }
 }
