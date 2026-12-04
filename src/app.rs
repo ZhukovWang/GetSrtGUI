@@ -1974,6 +1974,30 @@ mod tests {
     }
 
     #[test]
+    fn start_skips_files_without_english_and_clears_step_fields() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.tools = Some(ToolPaths {
+            mkvmerge: PathBuf::from("missing-mkvmerge"),
+            mkvextract: PathBuf::from("missing-mkvextract"),
+        });
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Ready,
+            1,
+        ));
+        state.rows[0].set_stage(JobStage::Merging, true);
+
+        state.start_jobs();
+
+        assert_eq!(state.rows[0].status, RowStatus::Skipped);
+        assert_eq!(state.rows[0].status_text(), "跳过：缺少英文字幕轨道");
+        assert!(state.rows[0].stage.is_none());
+        assert_eq!(state.rows[0].stage_step, 0);
+        assert_eq!(state.rows[0].stage_total, 0);
+    }
+
+    #[test]
     fn disconnected_queue_fails_active_rows_instead_of_leaving_them_locked() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut state = state_in(directory.path());

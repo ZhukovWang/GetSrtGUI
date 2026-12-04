@@ -407,3 +407,43 @@ fn jobs_pipeline_extracts_and_translates_through_two_queues() {
     assert!(output_path(&first).exists());
     assert!(output_path(&second).exists());
 }
+
+#[test]
+fn existing_chinese_file_reports_extract_then_merge_stages() {
+    let Some(tools) = installed_tools() else {
+        eprintln!("SKIP: MKVToolNix is not installed");
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mkv = create_fixture_mkv(&tools, directory.path());
+    let metadata = scan_file(&tools, &mkv, None).expect("scan fixture");
+    let suggestion = suggest_tracks(&metadata);
+
+    let receiver = spawn_jobs(
+        tools,
+        vec![JobRequest {
+            source: mkv.clone(),
+            chinese_id: suggestion.chinese,
+            english_id: suggestion.english.expect("English track"),
+            translate: false,
+            notes: String::new(),
+        }],
+        Arc::new(AtomicBool::new(false)),
+        1,
+        Arc::new(RwLock::new(TranslationConfig::default())),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut stages = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining).expect("job event") {
+            JobEvent::Stage { stage, .. } => stages.push(stage),
+            JobEvent::Finished { .. } => break,
+            JobEvent::Failed { error, .. } => panic!("job failed: {error}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(stages, vec![JobStage::Extracting, JobStage::Merging]);
+}
