@@ -1013,16 +1013,26 @@ impl AppState {
             self.running = false;
             self.cancel = None;
             self.runtime_translation = None;
+            let mut first_failure = None;
             for &row_index in &self.job_row_indices {
                 if let Some(row) = self.rows.get_mut(row_index)
                     && row.status.is_active()
                 {
                     row.status = RowStatus::Failed;
                     row.error = Some("任务队列意外结束".to_owned());
-                    row.progress_note = None;
+                    row.clear_stage();
+                    if first_failure.is_none() {
+                        first_failure = Some(FailureInfo {
+                            file_name: file_name(&row.source),
+                            error: "任务队列意外结束".to_owned(),
+                        });
+                    }
                     self.progress_done += 1;
                     self.progress_failed += 1;
                 }
+            }
+            if let Some(failure) = first_failure {
+                self.last_failure = Some(failure);
             }
             log::info!(
                 "batch ended: {} of {} file(s) reached a terminal state",
@@ -1071,6 +1081,13 @@ impl AppState {
                         RowStatus::Processing
                     }
                 };
+                log::debug!(
+                    "{}: stage {:?} ({}/{})",
+                    row.source.display(),
+                    stage,
+                    row.stage_step,
+                    row.stage_total
+                );
             }
             JobEvent::Progress {
                 stage, done, total, ..
@@ -2019,5 +2036,9 @@ mod tests {
         assert_eq!(state.rows[0].status, RowStatus::Failed);
         assert!(!state.rows[0].status.is_active());
         assert_eq!(state.progress_failed, 1);
+        assert!(state.rows[0].stage.is_none());
+        let failure = state.last_failure.as_ref().expect("remembered failure");
+        assert_eq!(failure.file_name, "Movie.mkv");
+        assert_eq!(failure.error, "任务队列意外结束");
     }
 }

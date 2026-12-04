@@ -169,15 +169,8 @@ pub fn spawn(
                         total: progress.total,
                     });
                 };
-                let merge_sender = sender.clone();
-                let merge_source = job.prepared.source.clone();
-                let mut on_merge = move || {
-                    let _ = merge_sender.send(Stage {
-                        index: job.index,
-                        source: merge_source.clone(),
-                        stage: JobStage::Merging,
-                    });
-                };
+                let mut on_merge =
+                    merge_notifier(sender.clone(), job.index, job.prepared.source.clone());
                 let event = finish_event(
                     job.index,
                     event_source,
@@ -274,15 +267,8 @@ pub fn spawn(
                     // translation queue.
                     let source = prepared.source.clone();
                     let mut on_progress = |_| {};
-                    let merge_sender = sender.clone();
-                    let merge_source = prepared.source.clone();
-                    let mut on_merge = move || {
-                        let _ = merge_sender.send(Stage {
-                            index,
-                            source: merge_source.clone(),
-                            stage: JobStage::Merging,
-                        });
-                    };
+                    let mut on_merge =
+                        merge_notifier(sender.clone(), index, prepared.source.clone());
                     let event = finish_event(
                         index,
                         source,
@@ -325,6 +311,17 @@ pub fn spawn(
     drop(sender);
     log::debug!("job workers started");
     receiver
+}
+
+/// Callback handed to `finish_file`: fires right before the SRT is written.
+fn merge_notifier(sender: mpsc::Sender<JobEvent>, index: usize, source: PathBuf) -> impl FnMut() {
+    move || {
+        let _ = sender.send(Stage {
+            index,
+            source: source.clone(),
+            stage: JobStage::Merging,
+        });
+    }
 }
 
 fn finish_event(index: usize, source: PathBuf, result: anyhow::Result<ProcessReport>) -> JobEvent {

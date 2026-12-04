@@ -89,7 +89,7 @@ make run
 - 取消会杀掉正在运行的 `mkvmerge`/`mkvextract`；网络请求不能立即中断，只会在超时/返回后停止。
 - 日志和错误信息不得包含 API Key。`TranslationConfig` / `MetadataConfig` 的 `Debug` 已做脱敏。
 - 文件列表状态分步显示：`1/6 等待提取` → `2/6 提取字幕中` → `3/6 等待翻译` →
-  `4/6 翻译中` → `5/6 合并中` → `6/6 完成`；已有中文字幕的文件为 4 步。
+  `4/6 翻译中` → `5/6 合并中` → `6/6 完成`；未勾选 AI 翻译且已有中文字幕的文件为 4 步。
   `RowStatus::Waiting` 和 `Processing` 都必须锁定该行控件；阶段事件由 `JobEvent::Stage` 发出，
   不要再用 UI 反推。
 
