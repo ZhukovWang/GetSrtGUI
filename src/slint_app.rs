@@ -635,7 +635,7 @@ fn file_entry(row: &crate::app::FileRow, index: usize) -> FileEntry {
         english_index,
         ai: row.ai_translate,
         has_notes: !row.notes.trim().is_empty(),
-        locked: row.status == crate::app::RowStatus::Processing,
+        locked: row.status.is_active(),
         status: row.status_text().into(),
         status_kind: AppState::status_kind(row),
     }

@@ -1,4 +1,4 @@
-use crate::jobs::{JobEvent, JobRequest, spawn as spawn_jobs};
+use crate::jobs::{JobEvent, JobRequest, JobStage, spawn as spawn_jobs};
 use crate::llm::HttpLlm;
 use crate::metadata::{MkvMetadata, MkvTrack, subtitle_tracks, suggest_tracks};
 use crate::movie_info::MovieInfo;
@@ -25,6 +25,7 @@ pub(crate) enum RowStatus {
     Scanning,
     Ready,
     NeedsConfirmation,
+    Waiting,
     Processing,
     Finished,
     Skipped,
@@ -40,12 +41,20 @@ impl RowStatus {
             Self::Scanning => "扫描中",
             Self::Ready => "已识别",
             Self::NeedsConfirmation => "需确认",
+            Self::Waiting => "等待中",
             Self::Processing => "处理中",
             Self::Finished => "完成",
             Self::Skipped => "跳过",
             Self::Failed => "失败",
             Self::Cancelled => "已取消",
         }
+    }
+
+    /// True while the row belongs to a running batch and must stay locked:
+    /// queued files are locked too, so their tracks and AI switch cannot change
+    /// after the step count has been decided.
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, Self::Processing | Self::Waiting)
     }
 }
 
@@ -69,6 +78,10 @@ pub(crate) struct FileRow {
     pub(crate) error: Option<String>,
     pub(crate) warnings: Vec<String>,
     pub(crate) progress_note: Option<String>,
+    /// Current pipeline stage while this row belongs to a running batch.
+    pub(crate) stage: Option<JobStage>,
+    pub(crate) stage_step: u8,
+    pub(crate) stage_total: u8,
     /// Per-file translation brief loaded from `Movie.notes.txt`.
     pub(crate) notes: String,
     pub(crate) scan_token: u64,
@@ -88,6 +101,9 @@ impl FileRow {
             error: None,
             warnings: Vec::new(),
             progress_note: None,
+            stage: None,
+            stage_step: 0,
+            stage_total: 0,
             notes,
             scan_token,
         }
@@ -123,7 +139,33 @@ impl FileRow {
         }
         self.warnings = suggestion.warnings;
         self.error = None;
+        self.clear_stage();
         self.metadata = Some(metadata);
+    }
+
+    fn set_stage(&mut self, stage: JobStage, translate: bool) {
+        let (step, total) = match (stage, translate) {
+            (JobStage::WaitingExtract, true) => (1, 6),
+            (JobStage::Extracting, true) => (2, 6),
+            (JobStage::QueuedForTranslation, true) => (3, 6),
+            (JobStage::Translating, true) => (4, 6),
+            (JobStage::Merging, true) => (5, 6),
+            (JobStage::WaitingExtract, false) => (1, 4),
+            (JobStage::Extracting, false) => (2, 4),
+            (JobStage::QueuedForTranslation | JobStage::Translating, false) => (2, 4),
+            (JobStage::Merging, false) => (3, 4),
+        };
+        self.stage = Some(stage);
+        self.stage_step = step;
+        self.stage_total = total;
+        self.progress_note = None;
+    }
+
+    fn clear_stage(&mut self) {
+        self.stage = None;
+        self.stage_step = 0;
+        self.stage_total = 0;
+        self.progress_note = None;
     }
 
     fn can_process(&self, translation_enabled: bool) -> bool {
@@ -143,10 +185,17 @@ impl FileRow {
     /// Status text shown in the table. Failures and skips carry a short reason
     /// so the user does not have to hover or open the log for the common cases.
     pub(crate) fn status_text(&self) -> String {
-        if self.status == RowStatus::Processing
-            && let Some(note) = &self.progress_note
+        if self.status == RowStatus::Finished && self.stage_total > 0 {
+            return format!("{}/{} 完成", self.stage_total, self.stage_total);
+        }
+        if self.status.is_active()
+            && let Some(stage) = self.stage
         {
-            return note.clone();
+            let detail = self
+                .progress_note
+                .as_deref()
+                .unwrap_or_else(|| stage.label());
+            return format!("{}/{} {}", self.stage_step, self.stage_total, detail);
         }
         if self.status == RowStatus::NeedsConfirmation
             && self.chinese_id.is_none()
@@ -219,6 +268,9 @@ pub struct AppState {
     tool_discovery: Option<Receiver<Option<ToolPaths>>>,
     job_rx: Option<Receiver<JobEvent>>,
     job_row_indices: Vec<usize>,
+    /// Per-job translation flag, parallel to `job_row_indices`; decides whether
+    /// this row shows a 4-step or a 6-step pipeline.
+    job_translate: Vec<bool>,
     runtime_translation: Option<Arc<RwLock<TranslationConfig>>>,
     cancel: Option<Arc<AtomicBool>>,
     next_scan_token: u64,
@@ -293,6 +345,7 @@ impl AppState {
             tool_discovery: None,
             job_rx: None,
             job_row_indices: Vec::new(),
+            job_translate: Vec::new(),
             runtime_translation: None,
             cancel: None,
             next_scan_token: 1,
@@ -564,7 +617,7 @@ impl AppState {
         let Some(row) = self.rows.get_mut(row_index) else {
             return;
         };
-        if row.status == RowStatus::Processing {
+        if row.status.is_active() {
             return;
         }
         row.chinese_id = if option_index == 0 {
@@ -582,7 +635,7 @@ impl AppState {
         let Some(row) = self.rows.get_mut(row_index) else {
             return;
         };
-        if row.status == RowStatus::Processing {
+        if row.status.is_active() {
             return;
         }
         row.english_id = if option_index == 0 {
@@ -600,7 +653,7 @@ impl AppState {
         let Some(row) = self.rows.get_mut(row_index) else {
             return;
         };
-        if row.status == RowStatus::Processing {
+        if row.status.is_active() {
             return;
         }
         row.ai_translate = value;
@@ -697,7 +750,7 @@ impl AppState {
             RowStatus::Ready | RowStatus::Finished => 0,
             RowStatus::NeedsConfirmation | RowStatus::AwaitingScan | RowStatus::Scanning => 1,
             RowStatus::Processing => 2,
-            RowStatus::Skipped | RowStatus::Cancelled => 3,
+            RowStatus::Waiting | RowStatus::Skipped | RowStatus::Cancelled => 3,
             RowStatus::NeedsTools | RowStatus::Failed => 4,
         }
     }
@@ -736,6 +789,7 @@ impl AppState {
 
         let mut requests = Vec::new();
         let mut row_indices = Vec::new();
+        let mut translate_flags = Vec::new();
         for (index, row) in self.rows.iter_mut().enumerate() {
             let Some(english_id) = row.english_id else {
                 log::warn!(
@@ -744,6 +798,7 @@ impl AppState {
                 );
                 row.status = RowStatus::Skipped;
                 row.error = Some("缺少英文字幕轨道".to_owned());
+                row.clear_stage();
                 continue;
             };
             if row.ai_translate && !translation_enabled {
@@ -753,6 +808,7 @@ impl AppState {
                 );
                 row.status = RowStatus::Skipped;
                 row.error = Some("已勾选 AI 翻译，但翻译功能未启用".to_owned());
+                row.clear_stage();
                 continue;
             }
             if !row.ai_translate && row.chinese_id.is_none() {
@@ -762,6 +818,7 @@ impl AppState {
                 );
                 row.status = RowStatus::Skipped;
                 row.error = Some("缺少中文字幕，且未勾选 AI 翻译".to_owned());
+                row.clear_stage();
                 continue;
             }
             let chinese_id = if row.ai_translate {
@@ -777,9 +834,10 @@ impl AppState {
                 notes: row.notes.clone(),
             });
             row_indices.push(index);
-            row.status = RowStatus::Processing;
+            translate_flags.push(row.ai_translate);
+            row.set_stage(JobStage::WaitingExtract, row.ai_translate);
+            row.status = RowStatus::Waiting;
             row.error = None;
-            row.progress_note = None;
         }
         if requests.is_empty() {
             self.last_status = "没有可处理的文件，请先选择英文字幕轨道".to_owned();
@@ -791,6 +849,7 @@ impl AppState {
         self.cancel = Some(cancel.clone());
         self.runtime_translation = Some(runtime_translation.clone());
         self.job_row_indices = row_indices;
+        self.job_translate = translate_flags;
         log::info!(
             "starting job batch with {} file(s), translation={translation_enabled}",
             self.job_row_indices.len()
@@ -993,8 +1052,14 @@ impl AppState {
         };
         match event {
             JobEvent::Stage { stage, .. } => {
-                row.status = RowStatus::Processing;
-                row.progress_note = Some(stage.label().to_owned());
+                let translate = self.job_translate.get(index).copied().unwrap_or(false);
+                row.set_stage(stage, translate);
+                row.status = match stage {
+                    JobStage::WaitingExtract | JobStage::QueuedForTranslation => RowStatus::Waiting,
+                    JobStage::Extracting | JobStage::Translating | JobStage::Merging => {
+                        RowStatus::Processing
+                    }
+                };
             }
             JobEvent::Progress {
                 stage, done, total, ..
@@ -1128,7 +1193,7 @@ impl AppState {
             row.status = RowStatus::AwaitingScan;
             row.error = None;
             row.warnings.clear();
-            row.progress_note = None;
+            row.clear_stage();
             row.scan_token = token;
             token = token.wrapping_add(1);
         }
@@ -1820,5 +1885,80 @@ mod tests {
             state.config.mkvtoolnix_dir.as_deref()
         );
         assert_eq!(state.rows[0].status, RowStatus::Scanning);
+    }
+
+    #[test]
+    fn waiting_rows_show_step_numbers() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Waiting,
+            1,
+        ));
+        state.rows[0].set_stage(JobStage::WaitingExtract, true);
+
+        assert_eq!(state.rows[0].status_text(), "1/6 等待提取");
+    }
+
+    #[test]
+    fn translating_rows_combine_step_and_batch_progress() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Processing,
+            1,
+        ));
+        state.rows[0].set_stage(JobStage::Translating, true);
+        state.rows[0].progress_note = Some("翻译中 3/12".to_owned());
+
+        assert_eq!(state.rows[0].status_text(), "4/6 翻译中 3/12");
+    }
+
+    #[test]
+    fn files_with_existing_chinese_use_four_steps() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Processing,
+            1,
+        ));
+        state.rows[0].set_stage(JobStage::Merging, false);
+
+        assert_eq!(state.rows[0].status_text(), "3/4 合并中");
+    }
+
+    #[test]
+    fn finished_rows_show_the_final_step() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Processing,
+            1,
+        ));
+        state.rows[0].set_stage(JobStage::Merging, true);
+        state.rows[0].status = RowStatus::Finished;
+
+        assert_eq!(state.rows[0].status_text(), "6/6 完成");
+    }
+
+    #[test]
+    fn waiting_rows_reject_ai_and_track_changes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut state = state_in(directory.path());
+        state.rows.push(FileRow::new(
+            directory.path().join("Movie.mkv"),
+            RowStatus::Waiting,
+            1,
+        ));
+
+        state.set_ai_translate(0, true);
+        state.select_english_track(0, 1);
+
+        assert!(!state.rows[0].ai_translate);
+        assert!(state.rows[0].english_id.is_none());
     }
 }
