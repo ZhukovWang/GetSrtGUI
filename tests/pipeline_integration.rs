@@ -1,9 +1,10 @@
-use get_srt_gui::jobs::{JobEvent, JobRequest, spawn as spawn_jobs};
+use get_srt_gui::jobs::{JobEvent, JobRequest, JobStage, spawn as spawn_jobs};
 use get_srt_gui::metadata::suggest_tracks;
 use get_srt_gui::output::output_path;
 use get_srt_gui::pipeline::{finish_file, prepare_file, process_file, scan_file};
 use get_srt_gui::settings::TranslationConfig;
 use get_srt_gui::tools::{ToolPaths, discover_tools};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -69,6 +70,7 @@ fn creates_separate_chinese_and_english_cues_from_real_mkv() {
         "",
         None,
         &mut |_| {},
+        &mut || {},
     )
     .expect("process fixture");
 
@@ -117,7 +119,8 @@ fn extraction_and_merge_stages_compose() {
         "Chinese cues stay in memory for the merge stage"
     );
 
-    let report = finish_file(prepared, None, None, &mut |_| {}).expect("merge extracted cues");
+    let report =
+        finish_file(prepared, None, None, &mut |_| {}, &mut || {}).expect("merge extracted cues");
     assert_eq!(report.chinese_cues, 2);
     assert_eq!(report.english_cues, 2);
     assert!(report.output.exists());
@@ -145,6 +148,7 @@ fn refuses_to_overwrite_existing_bilingual_srt() {
         "",
         None,
         &mut |_| {},
+        &mut || {},
     )
     .expect_err("must not overwrite");
 
@@ -245,6 +249,7 @@ fn translates_english_only_mkv_into_same_cue_bilingual_srt() {
         "科幻动作片；主角 Neo 译「尼奥」。",
         None,
         &mut |_| {},
+        &mut || {},
     )
     .expect("translate fixture");
     server.join().expect("fake model thread");
@@ -369,11 +374,30 @@ fn jobs_pipeline_extracts_and_translates_through_two_queues() {
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut finished = 0;
+    let mut stages: BTreeMap<usize, Vec<JobStage>> = BTreeMap::new();
     while finished < 2 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = receiver.recv_timeout(remaining).expect("job event");
         match event {
-            JobEvent::Finished { .. } => finished += 1,
+            JobEvent::Stage { index, stage, .. } => {
+                stages.entry(index).or_default().push(stage);
+            }
+            JobEvent::Finished { index, .. } => {
+                assert_eq!(
+                    stages.get(&index).map(Vec::as_slice),
+                    Some(
+                        [
+                            JobStage::Extracting,
+                            JobStage::QueuedForTranslation,
+                            JobStage::Translating,
+                            JobStage::Merging,
+                        ]
+                        .as_slice()
+                    ),
+                    "unexpected stage sequence for file {index}"
+                );
+                finished += 1;
+            }
             JobEvent::Failed { error, .. } => panic!("job failed: {error}"),
             _ => {}
         }

@@ -1,4 +1,4 @@
-use crate::jobs::JobEvent::{Cancelled, Failed, Finished, Progress, Skipped, Started};
+use crate::jobs::JobEvent::{Cancelled, Failed, Finished, Progress, Skipped, Stage};
 use crate::pipeline::{PreparedFile, ProcessReport, finish_file, prepare_file};
 use crate::settings::TranslationConfig;
 use crate::tools::{Cancelled as CancelledError, ToolPaths};
@@ -22,11 +22,33 @@ pub struct JobRequest {
     pub notes: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStage {
+    WaitingExtract,
+    Extracting,
+    QueuedForTranslation,
+    Translating,
+    Merging,
+}
+
+impl JobStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WaitingExtract => "等待提取",
+            Self::Extracting => "提取字幕中",
+            Self::QueuedForTranslation => "等待翻译",
+            Self::Translating => "翻译中",
+            Self::Merging => "合并中",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobEvent {
-    Started {
+    Stage {
         index: usize,
         source: PathBuf,
+        stage: JobStage,
     },
     Progress {
         index: usize,
@@ -125,6 +147,16 @@ pub fn spawn(
                 } else {
                     None
                 };
+                if sender
+                    .send(Stage {
+                        index: job.index,
+                        source: job.prepared.source.clone(),
+                        stage: JobStage::Translating,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
                 let progress_source = job.prepared.source.clone();
                 let event_source = job.prepared.source.clone();
                 let progress_sender = sender.clone();
@@ -137,6 +169,15 @@ pub fn spawn(
                         total: progress.total,
                     });
                 };
+                let merge_sender = sender.clone();
+                let merge_source = job.prepared.source.clone();
+                let mut on_merge = move || {
+                    let _ = merge_sender.send(Stage {
+                        index: job.index,
+                        source: merge_source.clone(),
+                        stage: JobStage::Merging,
+                    });
+                };
                 let event = finish_event(
                     job.index,
                     event_source,
@@ -145,6 +186,7 @@ pub fn spawn(
                         config.as_ref(),
                         Some(cancel.as_ref()),
                         &mut on_progress,
+                        &mut on_merge,
                     ),
                 );
                 if sender.send(event).is_err() {
@@ -175,9 +217,10 @@ pub fn spawn(
                     continue;
                 }
                 if sender
-                    .send(Started {
+                    .send(Stage {
                         index,
                         source: request.source.clone(),
+                        stage: JobStage::Extracting,
                     })
                     .is_err()
                 {
@@ -231,21 +274,48 @@ pub fn spawn(
                     // translation queue.
                     let source = prepared.source.clone();
                     let mut on_progress = |_| {};
+                    let merge_sender = sender.clone();
+                    let merge_source = prepared.source.clone();
+                    let mut on_merge = move || {
+                        let _ = merge_sender.send(Stage {
+                            index,
+                            source: merge_source.clone(),
+                            stage: JobStage::Merging,
+                        });
+                    };
                     let event = finish_event(
                         index,
                         source,
-                        finish_file(prepared, None, Some(cancel.as_ref()), &mut on_progress),
+                        finish_file(
+                            prepared,
+                            None,
+                            Some(cancel.as_ref()),
+                            &mut on_progress,
+                            &mut on_merge,
+                        ),
                     );
                     if sender.send(event).is_err() {
                         return;
                     }
-                } else if let Err(error) = prepared_tx.send(PreparedJob { index, prepared }) {
-                    let source = error.0.prepared.source;
-                    let _ = sender.send(Failed {
-                        index,
-                        source,
-                        error: "翻译队列已关闭".to_owned(),
-                    });
+                } else {
+                    if sender
+                        .send(Stage {
+                            index,
+                            source: prepared.source.clone(),
+                            stage: JobStage::QueuedForTranslation,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if let Err(error) = prepared_tx.send(PreparedJob { index, prepared }) {
+                        let source = error.0.prepared.source;
+                        let _ = sender.send(Failed {
+                            index,
+                            source,
+                            error: "翻译队列已关闭".to_owned(),
+                        });
+                    }
                 }
             }
         });
@@ -359,6 +429,39 @@ mod tests {
         }
         failed_indices.sort_unstable();
         assert_eq!(failed_indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn extraction_stage_is_reported_before_the_terminal_event() {
+        let receiver = spawn(
+            missing_tools(),
+            vec![JobRequest {
+                source: PathBuf::from("missing.mkv"),
+                chinese_id: Some(0),
+                english_id: 1,
+                translate: false,
+                notes: String::new(),
+            }],
+            Arc::new(AtomicBool::new(false)),
+            1,
+            Arc::new(RwLock::new(TranslationConfig::default())),
+        );
+
+        let first = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("stage event");
+        assert!(matches!(
+            first,
+            JobEvent::Stage {
+                index: 0,
+                stage: JobStage::Extracting,
+                ..
+            }
+        ));
+        let terminal = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("terminal event");
+        assert!(matches!(terminal, JobEvent::Failed { index: 0, .. }));
     }
 
     #[test]

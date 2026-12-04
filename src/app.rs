@@ -978,7 +978,7 @@ impl AppState {
 
     fn apply_job_event(&mut self, event: JobEvent) {
         let index = match &event {
-            JobEvent::Started { index, .. }
+            JobEvent::Stage { index, .. }
             | JobEvent::Progress { index, .. }
             | JobEvent::Finished { index, .. }
             | JobEvent::Failed { index, .. }
@@ -992,10 +992,9 @@ impl AppState {
             return;
         };
         match event {
-            JobEvent::Started { .. } => {
+            JobEvent::Stage { stage, .. } => {
                 row.status = RowStatus::Processing;
-                row.progress_note = Some("处理中".to_owned());
-                log::info!("started {}", row.source.display());
+                row.progress_note = Some(stage.label().to_owned());
             }
             JobEvent::Progress {
                 stage, done, total, ..

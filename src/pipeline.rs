@@ -60,6 +60,7 @@ pub fn process_file(
     notes: &str,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(TranslationProgress),
+    on_merge: &mut dyn FnMut(),
 ) -> Result<ProcessReport> {
     let prepared = prepare_file(
         tools,
@@ -70,7 +71,7 @@ pub fn process_file(
         notes,
         cancel,
     )?;
-    finish_file(prepared, translation, cancel, on_progress)
+    finish_file(prepared, translation, cancel, on_progress, on_merge)
 }
 
 /// Extraction stage: scan the MKV, extract and parse the selected subtitle
@@ -200,6 +201,7 @@ pub fn finish_file(
     translation: Option<&TranslationConfig>,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(TranslationProgress),
+    on_merge: &mut dyn FnMut(),
 ) -> Result<ProcessReport> {
     let PreparedFile {
         source,
@@ -214,6 +216,7 @@ pub fn finish_file(
         let combined = combine_tracks(&chinese_cues, &english_cues);
         check_cancel(cancel)?;
         let contents = srt::write(&combined.cues);
+        on_merge();
         write_new_atomic(&target, &contents)?;
         remove_translation_cache(&source);
         log::info!(
@@ -265,6 +268,7 @@ pub fn finish_file(
     .context("combine translated subtitles")?;
     check_cancel(cancel)?;
     let contents = srt::write(&cues);
+    on_merge();
     write_new_atomic(&target, &contents)?;
     if let Err(error) = cache.discard() {
         log::warn!("{error:#}");
@@ -475,6 +479,7 @@ mod tests {
             "",
             Some(&cancel),
             &mut |_| {},
+            &mut || {},
         )
         .expect_err("must be cancelled");
 
