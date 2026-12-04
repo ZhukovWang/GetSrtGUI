@@ -28,9 +28,13 @@ release:
 
 # Copy the release exe into dist/ for easy pickup.
 dist:
+ifeq ($(OS),Windows_NT)
+	@powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Action dist -Source $(RELEASE_BIN) -Dest $(DIST_BIN)
+else
 	@mkdir -p $(DIST_DIR)
 	@cp -f $(RELEASE_BIN) $(DIST_BIN)
 	@echo "Copied: $(DIST_BIN)"
+endif
 
 # Debug build (keeps a console window, useful for diagnostics).
 build:
@@ -38,13 +42,15 @@ build:
 	@$(MAKE) --no-print-directory prune
 	@echo "Built: $(DEBUG_BIN)"
 
-# Build and run the release exe, then prune even if the app exits non-zero.
+# Build and run the release exe, then copy and prune.
 run:
-	@$(CARGO) run --release; status=$$?; $(MAKE) --no-print-directory dist prune; exit $$status
+	$(CARGO) run --release
+	@$(MAKE) --no-print-directory dist prune
 
 # Build and run the debug exe (console stays visible).
 run-debug:
-	@$(CARGO) run; status=$$?; $(MAKE) --no-print-directory prune; exit $$status
+	$(CARGO) run
+	@$(MAKE) --no-print-directory prune
 
 # Tests cover lib/bins/tests only; examples/slint_preview.rs stays unbuilt.
 test:
@@ -78,6 +84,9 @@ preview:
 # this project's own binaries. Dependency artifacts are kept so the next build
 # stays incremental; use distclean after upgrading dependencies.
 prune:
+ifeq ($(OS),Windows_NT)
+	@powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Action prune
+else
 	@rm -rf target/*/incremental target/*/examples
 	@find target -type f -name '*.pdb' -delete 2>/dev/null || true
 	@for dir in target/*/deps; do \
@@ -87,6 +96,7 @@ prune:
 		done; \
 	done
 	@echo "Pruned intermediate artifacts."
+endif
 
 # Remove only this project's artifacts; compiled dependencies stay in target/.
 clean:
@@ -96,7 +106,11 @@ clean:
 # Slint 1.18 -> 1.19): Cargo never deletes old dependency versions by itself.
 distclean:
 	$(CARGO) clean
+ifeq ($(OS),Windows_NT)
+	@powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows.ps1 -Action distclean
+else
 	@rm -rf $(DIST_DIR)
+endif
 
 rebuild: clean
 	$(CARGO) build --release

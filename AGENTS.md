@@ -69,6 +69,7 @@ hash 二进制；`make lint` / `make test` 只覆盖 lib/bins/tests，不编译
 | `ui/main.slint` | 主窗口和所有弹窗 |
 | `ui/theme.slint` | 颜色、间距等主题 |
 | `tests/pipeline_integration.rs` | 真实 mkvmerge/mkvextract 集成测试 |
+| `scripts/windows.ps1` | Windows 下 make 的 dist/prune/distclean 辅助（cmd 没有 cp/rm/find） |
 
 ## 处理流程
 
